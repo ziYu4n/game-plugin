@@ -2,21 +2,27 @@
 # -*- coding: utf-8 -*-
 """iPhone 镜像保活：打开应用、断线重连、锁屏才输入密码、写日志和错误暂存。"""
 
+from contextvars import ContextVar
 import datetime
 import hashlib
 import json
+from pathlib import Path
 import os
 import re
 import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 
 import coords as coordlib
 from storage import atomic_write_json
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
+VISION_DIR = os.path.join(ROOT, "build", "vision")
+if os.path.isdir(VISION_DIR) and VISION_DIR not in sys.path:
+    sys.path.append(VISION_DIR)
 LOG_DIR = os.path.join(ROOT, "logs")
 DATA_DIR = os.path.join(ROOT, "data")
 ERROR_FILE = os.path.join(DATA_DIR, "errors.json")
@@ -66,6 +72,7 @@ JZ_ZHIGE = os.path.join(ROOT, "icons", "jz_zhige.png")
 JZ_JUEZHANGLIN = os.path.join(ROOT, "icons", "jz_juezhanglin.png")
 JZ_START = os.path.join(ROOT, "icons", "jz_start_match.png")
 JZ_EXIT = os.path.join(ROOT, "icons", "jz_exit_match.png")
+YANYUN_ICON = os.path.join(ROOT, "configs", "icons", "yanyun.png")
 POPUP_CLOSE_ICON = os.path.join(ROOT, "icons", "popup_close.png")
 POPUP_CLOSE_ALT = os.path.join(ROOT, "icons", "popup_close_alt.png")
 BACK_CHEVRON_LAND = os.path.join(ROOT, "icons", "back_chevron_land.png")
@@ -154,6 +161,11 @@ CONNECTING_WORDS = [
 
 _ax_warned = False
 run_mode = "idle"
+# 每次执行使用当前任务的明确选项。一次性置前重试不改变保存的偏好。
+foreground_clicks = ContextVar("foreground_clicks", default=False)
+_focus_owner = ContextVar("focus_owner", default=None)
+_scheduled_run = ContextVar("scheduled_run", default=False)
+FOCUS_HELPER = os.path.join(ROOT, "mirror_input.py")
 log_hook = None
 current_account = ""
 _shot_run = ""
@@ -165,6 +177,15 @@ _active_recording = None
 _wrong_app_cooldown_until = 0
 _perm_hint = ""
 app_phase = "idle"  # connecting|home|spotlight_search|game_announcement|game_playing|error|idle
+run_problem = None
+
+
+def report_problem(code, title, hint, action="retry"):
+    """保留失败发生的那一步，回桌面时产生的新阶段不应覆盖原因。"""
+    global run_problem
+    run_problem = dict(code=code, title=title, hint=hint, action=action, phase=app_phase)
+    log("WARN", "%s。%s" % (title, hint))
+    return False
 
 
 def set_phase(name):
@@ -283,6 +304,11 @@ def _hid_idle_seconds_from_text(text):
 
 def input_idle_seconds():
     """Return seconds since the last keyboard/mouse input, when available."""
+    try:
+        from mirror_input import seconds_idle
+        return seconds_idle()
+    except (AttributeError, OSError):
+        pass
     code, out, _err = run_cmd(["ioreg", "-c", "IOHIDSystem", "-d", "1"], timeout=2)
     if code != 0:
         return None
@@ -290,7 +316,7 @@ def input_idle_seconds():
 
 
 def wait_for_user_idle(min_idle=None, timeout=None):
-    """Wait briefly before a global HID event so normal mouse use wins."""
+    """Only bring the mirror forward when the user is idle."""
     cfg = click_defaults()
     if not cfg["respect_user_input"]:
         return True
@@ -300,14 +326,14 @@ def wait_for_user_idle(min_idle=None, timeout=None):
     warned = False
     while True:
         idle = input_idle_seconds()
-        if idle is None or idle >= min_idle:
+        if idle is not None and idle >= min_idle:
             return True
         if not warned:
             log("INFO", "检测到你正在使用鼠标，自动点击先等空闲")
             warned = True
         if should_stop() or time.time() >= end:
             return False
-        time.sleep(min(0.2, max(0.05, min_idle - idle)))
+        time.sleep(.2 if idle is None else min(.2, max(.05, min_idle - idle)))
 
 
 def note_ax_denied(text):
@@ -463,7 +489,7 @@ def emergency_stop(reason="F12"):
         restore_mouse()
         time.sleep(0.05)
     try:
-        subprocess.call(["pkill", "-f", os.path.join("scripts", "click")], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.call(["pkill", "-P", str(os.getpid()), "-x", "click"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except Exception:
         pass
     try:
@@ -565,10 +591,29 @@ def wait_f8_continue(hint, timeout=90):
     return False
 
 
+def can_post_input():
+    """不申请权限，避免未授权时反复启动键鼠工具。"""
+    import ctypes
+    try:
+        cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+        cg.CGPreflightPostEventAccess.restype = ctypes.c_bool
+        return bool(cg.CGPreflightPostEventAccess())
+    except (OSError, AttributeError):
+        return False
+
+
+def hotkeys_running():
+    return _f12_proc is not None and _f12_proc.poll() is None
+
+
 def start_f12_guardian(start_cb=None):
     """后台监听 F12/F8。"""
     global _f12_proc, _f12_thread, _f12_start_cb, _f12_last_mtime, _f8_last_mtime, _f12_lock
     import threading
+    if hotkeys_running() and start_cb is None:
+        return True
+    if not can_post_input():
+        return False
     if _f12_lock is None:
         _f12_lock = threading.Lock()
     with _f12_lock:
@@ -604,7 +649,7 @@ def start_f12_guardian(start_cb=None):
         if _f12_thread is None or not _f12_thread.is_alive():
             _f12_thread = threading.Thread(target=_f12_poll_loop, daemon=True)
             _f12_thread.start()
-        log("INFO", "全局热键已砸开：F12=强制终止并恢复鼠标；F8=点完继续")
+        log("INFO", "F12 可启动觉障林或终止当前任务")
         return True
 
 
@@ -623,14 +668,13 @@ def should_stop():
 
 
 def sleep_wait(seconds):
-    end = time.time() + seconds
-    while time.time() < end:
-        if should_stop():
+    remaining = max(0, seconds)
+    while remaining > 0:
+        if not wait_if_paused():
             return False
-        if run_mode == "paused":
-            time.sleep(0.2)
-            continue
-        time.sleep(0.2)
+        span = min(0.15, remaining)
+        time.sleep(span)
+        remaining -= span
     return not should_stop()
 
 
@@ -729,7 +773,10 @@ def has_window():
 
 
 def bring_front():
-    run_cmd(["osascript", "-e", 'tell application "iPhone Mirroring" to activate'], timeout=8)
+    if not foreground_clicks.get():
+        return
+    # Launch Services 能直接激活窗口，无需 Apple Events 自动化授权。
+    run_cmd(["open", "-a", APP_NAME], timeout=4)
 
 
 _last_mirror_front = 0
@@ -738,6 +785,8 @@ _last_mirror_front = 0
 def ensure_mirror_front(force=False):
     """把镜像置前。焦点留在镜像，不切回脚本合集；不用 HID。"""
     global _last_mirror_front
+    if not foreground_clicks.get():
+        return
     now = time.time()
     if not force and now - _last_mirror_front < 0.8:
         return
@@ -748,12 +797,10 @@ def ensure_mirror_front(force=False):
 
 def open_mirror():
     log("INFO", "正在打开 iPhone 镜像")
-    code, out, err = run_cmd(["open", "-a", APP_NAME], timeout=8)
-    if code != 0:
-        text = osascript("open")
-        if text.startswith("ERR"):
-            record_error("打开 iPhone 镜像失败", err or out or text)
-            return False
+    code, out, err = run_cmd(["open", "-g", "-a", APP_NAME], timeout=8)
+    if code:
+        record_error("打开 iPhone 镜像失败", err or out)
+        return False
     log("INFO", "已打开 iPhone 镜像")
     return True
 
@@ -907,7 +954,11 @@ _capture_deny_until = 0
 _capture_fail_streak = 0
 _screen_tcc_denied = False  # 一旦「could not create image」就硬停，直到重启进程
 CAPTURE_REUSE_SEC = 1.6
-TCC_DENY_SEC = 6 * 3600  # 无屏幕录制时半天内不再调用 screencapture
+TCC_DENY_SEC = 6 * 3600
+SCREEN_ACCESS_HINT = (
+    "无法读取镜像画面。请点「申请屏幕录制权限」，在系统设置 → 隐私与安全性 → "
+    "屏幕与系统音频录制中允许系统提示的启动程序。若系统要求重新打开，请重启脚本后台再试。"
+)
 
 
 def screen_tcc_denied():
@@ -942,6 +993,8 @@ def refresh_metrics(info=None, shot_path=None):
         )
     except Exception as e:
         log("WARN", "构建 metrics 失败: %s" % e)
+        return _last_metrics
+    if m == _last_metrics:
         return _last_metrics
     _last_metrics = m
     if m.shot_space == "unknown":
@@ -990,6 +1043,12 @@ def capture_denied():
     return time.time() < _capture_deny_until
 
 
+def screen_access_failure_hint():
+    if capture_denied() and not screen_tcc_denied():
+        return "上一次截图失败，请等 %s 秒再试。" % max(1, int(_capture_deny_until - time.time()) + 1)
+    return SCREEN_ACCESS_HINT
+
+
 def note_capture_fail(reason=""):
     """截图失败 → 立刻冷却。TCC 拒绝则硬停，避免连环弹「屏幕录制」。"""
     global _capture_fail_streak, _capture_deny_until, _last_cap_warn, _screen_tcc_denied
@@ -1007,11 +1066,7 @@ def note_capture_fail(reason=""):
         _capture_deny_until = now + TCC_DENY_SEC
         if now - _last_cap_warn > 3:
             _last_cap_warn = now
-            log("ERROR", "屏幕录制未授权（%s）→ 已停止一切截图 %.0f 小时。"
-                "请：系统设置 → 隐私与安全性 → 屏幕与系统音频录制 → 打开当前启动程序"
-                "（网页启动通常是「终端」），"
-                "若系统提示则选择退出并重新打开，再点开始。"
-                % ((reason or "TCC").strip()[:80], TCC_DENY_SEC / 3600.0))
+            log("ERROR", "屏幕录制不可用（%s）。%s" % ((reason or "TCC").strip()[:80], SCREEN_ACCESS_HINT))
         return
     cool = 90 if _capture_fail_streak >= 2 else 30
     _capture_deny_until = now + cool
@@ -1039,7 +1094,7 @@ def clear_screen_tcc_deny():
 def screen_capture_authorized(request=False):
     """Ask macOS about Screen Recording without touching the mirrored phone."""
     if not ALLOW_SCREEN_CAPTURE:
-        return True
+        return False
     try:
         import ctypes
         core_graphics = ctypes.CDLL(
@@ -1049,7 +1104,8 @@ def screen_capture_authorized(request=False):
         preflight.argtypes = []
         preflight.restype = ctypes.c_bool
         if bool(preflight()):
-            clear_screen_tcc_deny()
+            if screen_tcc_denied():
+                clear_screen_tcc_deny()
             return True
         if request:
             ask = core_graphics.CGRequestScreenCaptureAccess
@@ -1061,17 +1117,21 @@ def screen_capture_authorized(request=False):
         return False
     except Exception as e:
         log("WARN", "无法预检屏幕录制权限：%s" % e)
-        # Older macOS versions may not expose the preflight symbols. Preserve
-        # the existing screenshot-based behavior there.
-        return True
+        return False
 
 
 def ensure_screen_capture_access(request=False):
     """Fail before mirror restart/clicks when Screen Recording is unavailable."""
-    if screen_capture_authorized(request=request):
-        return True
-    note_capture_fail("not authorized (preflight)")
-    return False
+    if not ALLOW_SCREEN_CAPTURE:
+        return False
+    if not screen_capture_authorized(request=request):
+        if not screen_tcc_denied():
+            note_capture_fail("not authorized (preflight)")
+        return False
+    if capture_denied():
+        log("WARN", "截图失败后仍在冷却，暂不操作镜像")
+        return False
+    return True
 
 
 def screenshot_fresh(max_age=None):
@@ -1085,10 +1145,7 @@ def screenshot_fresh(max_age=None):
 
 
 def capture_window(force=False):
-    """截图入口。默认永不调用 screencapture，避免弹「屏幕录制」卡死。
-
-    只复用磁盘上已有截图刷新 metrics；需要识图时请先手动放图或改 ALLOW_SCREEN_CAPTURE。
-    """
+    """force 只跳过短时缓存，不能跳过授权限制或截图失败冷却。"""
     # 硬开关：禁止主动截屏（用户要求去掉要权限的逻辑）
     if not ALLOW_SCREEN_CAPTURE:
         if os.path.isfile(SCREENSHOT) and os.path.getsize(SCREENSHOT) > 1000:
@@ -1099,9 +1156,7 @@ def capture_window(force=False):
                     refresh_metrics(info=info, shot_path=SCREENSHOT)
             return True
         return False
-    if _screen_tcc_denied and not force:
-        return False
-    if capture_denied() and not force:
+    if screen_tcc_denied() or capture_denied():
         return False
     if (not force) and screenshot_fresh():
         return True
@@ -1115,15 +1170,16 @@ def capture_window(force=False):
     if os.path.exists(SCREENSHOT):
         try:
             os.remove(SCREENSHOT)
-        except Exception:
-            pass
+        except OSError as exc:
+            note_capture_fail(str(exc))
+            return False
     err, out = "", ""
     if window_id:
         code, out, err = run_cmd(
             ["screencapture", "-x", "-o", "-l", str(window_id), SCREENSHOT],
             timeout=4,
         )
-        if os.path.isfile(SCREENSHOT) and os.path.getsize(SCREENSHOT) > 1000:
+        if code == 0 and os.path.isfile(SCREENSHOT) and os.path.getsize(SCREENSHOT) > 1000:
             refresh_metrics(info=info, shot_path=SCREENSHOT)
             note_capture_ok()
             return True
@@ -1171,104 +1227,71 @@ def in_window_safe(fx, fy):
     return 0.02 <= float(fx) <= 0.98 and 0.06 <= float(fy) <= 0.98
 
 
-def pid_click_screen(x, y, tag=""):
-    """Click only inside the mirroring process; never emit a global HID event."""
-    if not ensure_click_bin():
+def _active_pid():
+    code, value, _ = run_cmd([sys.executable, FOCUS_HELPER], timeout=2)
+    return int(value) if not code and value.isdigit() else 0
+
+
+def _prepare_directed_input():
+    """用户选了置前才可临时切换，后台模式永远不激活其他窗口。"""
+    if should_stop():
         return False
+    if not foreground_clicks.get():
+        return True
     pid = get_mirror_pid()
     if not pid:
         return False
-    log("INFO", "镜像内点击 screen=%.1f,%.1f%s" % (
-        float(x), float(y), (" " + tag) if tag else "",
-    ))
-    code, out, err = run_cmd([CLICK_BIN, str(pid), str(x), str(y)], timeout=8)
-    if code != 0:
-        log("WARN", "镜像内点击失败: %s" % (err or out))
+    if _active_pid() == pid:
+        return True
+    if not wait_for_user_idle():
+        return report_problem("busy", "未等到键鼠空闲，本轮已停止", "键鼠空闲后可以重试。")
+    if should_stop():
         return False
-    return True
+    previous = _active_pid()
+    if not previous:
+        return False
+    if previous != pid:
+        _focus_owner.set((previous, pid))
+        bring_front()
+        if not sleep_wait(.18) or _active_pid() != pid:
+            return False
+    return not should_stop()
+
+
+def _window_gesture(start, end=None, tag="", expected_window=None):
+    from mirror_input import window_gesture
+    # 多任务已在读取第二帧前完成置前。此时如果用户切走或窗口改变，
+    # 不再等待、抢回焦点或把旧坐标发给新窗口。
+    if expected_window is None and not _prepare_directed_input():
+        return False
+    pid = get_mirror_pid()
+    if expected_window is not None and foreground_clicks.get() and _active_pid() != pid:
+        return False
+    info = window_info()
+    if not pid or not info or should_stop() or (expected_window is not None and info != expected_window):
+        return False
+    log("INFO", "镜像窗口内%s %s" % ("滑动" if end else "点击", tag))
+    try:
+        return window_gesture(pid, info, start, end, background=not foreground_clicks.get(),
+                              cancelled=should_stop)
+    except (AttributeError, OSError) as exc:
+        log("WARN", "镜像窗口操作不可用 %s" % exc)
+        return False
+
+
+def pid_click_screen(x, y, tag=""):
+    return _window_gesture((x, y), tag=tag)
 
 
 def game_click_screen(x, y, tag=""):
-    """Click strict in-game UI, restoring the cursor immediately afterwards."""
-    if not ensure_click_bin():
-        return False
-    pid = get_mirror_pid()
-    if not pid:
-        return False
-    if not wait_for_user_idle():
-        log("INFO", "鼠标仍在使用，游戏点击降级为镜像进程内点击")
-        return pid_click_screen(x, y, tag=tag)
-    ensure_mirror_front(force=True)
-    log("INFO", "游戏点击(立即还原光标) screen=%.1f,%.1f%s" % (
-        float(x), float(y), (" " + tag) if tag else "",
-    ))
-    code, out, err = run_cmd([CLICK_BIN, "--hid-restore", str(x), str(y)], timeout=8)
-    if code != 0:
-        log("WARN", "游戏点击失败: %s" % (err or out))
-        return False
-    return True
+    return silent_click_screen(x, y, tag=tag, force_hid=True)
 
 
 def silent_click_screen(x, y, tag="", force_hid=False):
-    """点击镜像。
-
-    soft（默认）：只用 postToPid，绝不向屏幕发 HID（避免点到「脚本合集」的终止按钮）。
-    assist：游戏内提示人手点，点完按 F8
-    pid：同 soft
-    hid：瞬移光标（会抢鼠标，不推荐）
-    force_hid：回放/校准复点强制用 hid-nowarp
-      —— cghidEventTap + 绝对坐标，不 warp 光标（见 click.swift 顶部说明）。
-      镜像内 postToPid 常无效，所以游戏内脚本也走这条，不是「偷光标的旧 HID」。
-    """
-    if not ensure_click_bin():
+    """保留旧参数兼容已保存的步骤。两种模式都只操作镜像，不发系统鼠标事件。"""
+    if should_stop():
         return False
-    pid = get_mirror_pid()
-    if not pid:
-        return False
-    ensure_mirror_front(force=False)
-    mode = click_defaults()["mode"]
-    if mode == "assist" and in_game_phase() and not force_hid:
-        fx = fy = 0.5
-        info = window_info()
-        if info:
-            ox, oy, ow, oh = info["outer"]
-            if ow > 1 and oh > 1:
-                fx = (float(x) - float(ox)) / float(ow)
-                fy = (float(y) - float(oy)) / float(oh)
-        return wait_f8_continue(
-            "请点击镜像大约位置 %.0f%% , %.0f%%%s" % (
-                max(0, min(100, fx * 100)), max(0, min(100, fy * 100)),
-                (" " + tag) if tag else "",
-            ),
-            timeout=click_defaults()["manual_timeout"],
-        )
-    use_hid = force_hid or mode == "hid"
-    if use_hid:
-        if wait_for_user_idle():
-            ensure_mirror_front(force=True)
-            time.sleep(0.06)
-            # nowarp：不挪光标，比 restore 更稳，也不易点到脚本合集
-            log("INFO", "脚本点击(HID) screen=%.1f,%.1f%s" % (float(x), float(y), (" " + tag) if tag else ""))
-            code, out, err = run_cmd([CLICK_BIN, "--hid-nowarp", str(x), str(y)], timeout=8)
-            if code != 0:
-                code, out, err = run_cmd([CLICK_BIN, "--hid-restore", str(x), str(y)], timeout=8)
-            if code != 0:
-                code, out, err = run_cmd([CLICK_BIN, str(pid), str(x), str(y)], timeout=8)
-        else:
-            log("INFO", "鼠标仍在使用，降级为镜像进程内点击")
-            code, out, err = run_cmd([CLICK_BIN, str(pid), str(x), str(y)], timeout=8)
-    else:
-        # soft / pid：只注入镜像进程
-        log("INFO", "脚本点击(pid) screen=%.1f,%.1f%s" % (float(x), float(y), (" " + tag) if tag else ""))
-        code, out, err = run_cmd([CLICK_BIN, str(pid), str(x), str(y)], timeout=8)
-        # 游戏内 pid 常无效：自动补一枪 HID（仅当已在游戏阶段）
-        if code == 0 and in_game_phase() and wait_for_user_idle():
-            ensure_mirror_front(force=True)
-            run_cmd([CLICK_BIN, "--hid-nowarp", str(x), str(y)], timeout=8)
-    if code != 0:
-        log("WARN", "模拟点击失败: %s" % (err or out))
-        return False
-    return True
+    return pid_click_screen(x, y, tag=tag)
 
 
 def in_game_phase():
@@ -1436,12 +1459,7 @@ def match_defaults():
 
 
 def click_defaults():
-    """点击策略：
-    soft=默认：HID 绝对坐标、不挪光标（推荐，进游戏可用）
-    assist=游戏内提示人手点，点完按 F8
-    pid=postToPid（不抢鼠标，进游戏常无效）
-    hid=瞬移光标（会抢鼠标）
-    """
+    """前台兼容仅在本轮显式允许时可用。"""
     data = load_common() or {}
     cfg = data.get("click") or {}
     mode = (cfg.get("mode") or "soft").strip().lower()
@@ -2224,25 +2242,7 @@ def right_back_points(items, allow_fallback=True):
 
 
 def raw_click_screen(x, y, tag=""):
-    """遍历点击：先置前镜像，再用 soft HID；避免点到脚本合集。"""
-    if not ensure_click_bin():
-        return False
-    pid = get_mirror_pid()
-    if not pid:
-        return False
-    log("INFO", "遍历点击 screen=%.1f,%.1f%s" % (float(x), float(y), (" " + tag) if tag else ""))
-    if wait_for_user_idle():
-        ensure_mirror_front(force=True)
-        time.sleep(0.06)
-        code, out, err = run_cmd([CLICK_BIN, "--hid-nowarp", str(x), str(y)], timeout=8)
-        if code != 0:
-            code, out, err = run_cmd([CLICK_BIN, str(pid), str(x), str(y)], timeout=8)
-    else:
-        code, out, err = run_cmd([CLICK_BIN, str(pid), str(x), str(y)], timeout=8)
-    if code != 0:
-        log("WARN", "遍历点击失败: %s" % (err or out))
-        return False
-    return True
+    return silent_click_screen(x, y, tag=tag, force_hid=True)
 
 
 def _grid_points(x0, y0, x1, y1, cols, rows):
@@ -2623,7 +2623,7 @@ def load_config_file(path):
 
 
 def _iter_config_json_paths():
-    """根目录 + configs/燕云|星穹铁道 子目录里的脚本。"""
+    """读取根目录和分组子目录中的脚本。"""
     if not os.path.isdir(CONFIG_DIR):
         return
     skip = ("common.json", "catalog.json", "keep_alive.json")
@@ -2659,7 +2659,6 @@ def load_catalog():
     return {
         "groups": [
             {"id": "yanyun", "name": "燕云十六声"},
-            {"id": "starrail", "name": "星穹铁道"},
         ],
     }
 
@@ -2904,7 +2903,7 @@ def delete_script(script_id):
         if step.get("recording_id"):
             rid = step.get("recording_id")
             break
-    folder = os.path.join(RECORD_DIR, rid)
+    folder = recording_folder(rid) if rid == sid else None
     path = cfg.get("_path") or ""
     if path and os.path.isfile(path):
         try:
@@ -2923,7 +2922,7 @@ def delete_script(script_id):
                     os.remove(p)
                 except Exception as e:
                     return False, "删除配置失败：%s" % e
-    if _is_recorded_script(cfg) and os.path.isdir(folder):
+    if _is_recorded_script(cfg) and folder and os.path.isdir(folder):
         try:
             shutil.rmtree(folder)
         except Exception as e:
@@ -3240,7 +3239,6 @@ def list_groups():
     if not groups:
         groups = [
             {"id": "yanyun", "name": "燕云十六声", "scripts": []},
-            {"id": "starrail", "name": "星穹铁道", "scripts": []},
         ]
     by_id = {}
     for g in groups:
@@ -3297,17 +3295,21 @@ def ocr_items(accurate=False, recapture=True):
     elif not (os.path.isfile(SCREENSHOT) and os.path.getsize(SCREENSHOT) > 1000):
         if not capture_window(force=False):
             return []
+    return _ocr_file(SCREENSHOT, accurate)
+
+
+def _ocr_file(path, accurate=False):
     args = [OCR_BIN, "--boxes"]
     if accurate:
         args.append("--accurate")
-    args.append(SCREENSHOT)
+    args.append(path)
     # accurate 在本机常卡死；超时缩短后立刻回落快模式，避免每轮空等 20s
     code, out, err = run_cmd(args, timeout=8 if accurate else 12)
     if code != 0:
         if accurate:
             # Vision .accurate 在部分机子上会卡死到 timeout；快模式通常够用
             log("WARN", "准 OCR 失败(%s)，改用快 OCR" % (err or out or "empty"))
-            return ocr_items(accurate=False, recapture=False)
+            return _ocr_file(path)
         log("WARN", "OCR 识别失败: %s" % (err or out))
         return []
     items = []
@@ -3327,7 +3329,7 @@ def ocr_items(accurate=False, recapture=True):
             continue
     if accurate and not items:
         log("WARN", "准 OCR 无结果，改用快 OCR")
-        return ocr_items(accurate=False, recapture=False)
+        return _ocr_file(path)
     return items
 
 
@@ -3336,23 +3338,13 @@ def silent_click_at(x, y):
     return silent_click_screen(x, y, tag="(at)")
 
 
-def silent_drag(x1, y1, x2, y2):
-    if not ensure_click_bin():
-        return False
-    pid = get_mirror_pid()
-    if not pid:
-        return False
-    code, out, err = run_cmd([
-        CLICK_BIN, "--drag", str(pid),
-        str(x1), str(y1), str(x2), str(y2),
-    ], timeout=8)
-    if code != 0:
-        log("WARN", "模拟滑动失败: %s" % (err or out))
-        return False
-    return True
+def silent_drag(x1, y1, x2, y2, *, expected_window=None):
+    return _window_gesture((x1, y1), (x2, y2), expected_window=expected_window)
 
 
 def silent_swipe_scroll(x, y, dx):
+    if not foreground_clicks.get():
+        return False
     if not ensure_click_bin():
         return False
     code, out, err = run_cmd([
@@ -3370,9 +3362,8 @@ def send_hotkey(name, focus=False):
     pid = get_mirror_pid()
     if not pid:
         return False
-    if focus:
-        bring_front()
-        time.sleep(0.12)
+    if focus and not _prepare_directed_input():
+        return False
     code, out, err = run_cmd([CLICK_BIN, "--hotkey", str(pid), name], timeout=8)
     if code != 0:
         log("WARN", "快捷键失败: %s" % (err or out))
@@ -3381,225 +3372,59 @@ def send_hotkey(name, focus=False):
 
 
 # 镜像窗口目标尺寸（竖屏约手机比例；横屏对调）
-MIRROR_MIN_H = 620
-MIRROR_MIN_W = 280
-MIRROR_TARGET_PORT = (450, 980)   # 竖屏常用
-MIRROR_TARGET_LAND = (980, 450)   # 横屏常用
+MIRROR_TARGET_PORT = (400, 860)
+MIRROR_TARGET_LAND = (950, 460)
+
+
+def ensure_mirror_large(min_h=None, min_w=None, max_zoom=8, to_max=False):
+    """按镜像窗口的实际变化逐档放大。不重置尺寸、拖拽或切换焦点。"""
+    info = window_info()
+    if not info:
+        return False
+    w, h = info["outer"][2:]
+    tw, th = MIRROR_TARGET_LAND if w >= h else MIRROR_TARGET_PORT
+    tw, th = min_w or tw, min_h or th
+    for _ in range(max_zoom):
+        if w >= tw and h >= th and not to_max:
+            break
+        if should_stop() or not send_hotkey("cmd-+") or not sleep_wait(0.25):
+            return False
+        info = window_info()
+        if not info:
+            return False
+        new_size = info["outer"][2:]
+        if tuple(new_size) == (w, h):
+            break
+        w, h = new_size
+    log("INFO", "镜像尺寸 %s×%s" % (w, h))
+    return w >= tw and h >= th
 
 
 def set_mirror_window_size(w, h):
-    """尽量把镜像窗口改到 w×h。优先 AX/System Events，不行再 HID 拖右下角。"""
-    try:
-        w = int(round(float(w)))
-        h = int(round(float(h)))
-    except Exception:
-        return None
+    """兼容旧命令行，使用镜像支持的离散缩放档位。"""
+    w, h = int(w), int(h)
     if w < 200 or h < 200:
         return None
     info = window_info()
-    if not info:
-        log("WARN", "设置尺寸失败：找不到镜像窗口")
-        return None
-    ox, oy, ow, oh = info["outer"]
-    if abs(ow - w) < 8 and abs(oh - h) < 8:
-        return int(ow), int(oh)
-
-    ensure_mirror_front(force=True)
-    time.sleep(0.15)
-
-    # 1) AppleScript / AX
-    text = (osascript("set-size", w, h) or "").strip()
-    time.sleep(0.25)
-    info2 = window_info()
-    if info2:
-        nw, nh = int(info2["outer"][2]), int(info2["outer"][3])
-        if nw >= min(w, int(ow) + 30) or nh >= min(h, int(oh) + 30):
-            if abs(nw - w) < 40 and abs(nh - h) < 40:
-                return nw, nh
-            # 有变化但未到位，继续拖
-            ox, oy, ow, oh = info2["outer"]
-
-    # 2) HID 拖右下角（系统级，不编译新工具）
-    if _hid_drag_resize(ox, oy, ow, oh, w, h):
-        time.sleep(0.3)
-        info3 = window_info()
-        if info3:
-            return int(info3["outer"][2]), int(info3["outer"][3])
-
-    if text.startswith("ERR"):
-        log("WARN", "设置镜像尺寸：%s" % text)
-    info4 = window_info()
-    if info4:
-        return int(info4["outer"][2]), int(info4["outer"][3])
-    return None
-
-
-def _hid_drag_resize(ox, oy, ow, oh, tw, th):
-    """从窗口右下角拖到目标右下角，触发系统缩放。"""
-    try:
-        import Quartz
-    except Exception:
-        # ctypes 回退
-        return _hid_drag_resize_ctypes(ox, oy, ow, oh, tw, th)
-    try:
-        x0 = float(ox) + float(ow) - 2.0
-        y0 = float(oy) + float(oh) - 2.0
-        x1 = float(ox) + float(tw) - 2.0
-        y1 = float(oy) + float(th) - 2.0
-        # 略往外一点更容易抓到边缘
-        x0 = max(x0, float(ox) + 20)
-        y0 = max(y0, float(oy) + 40)
-
-        def post(etype, x, y, button=Quartz.kCGMouseButtonLeft):
-            ev = Quartz.CGEventCreateMouseEvent(None, etype, (x, y), button)
-            if ev:
-                Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
-
-        bring_front()
-        time.sleep(0.08)
-        post(Quartz.kCGEventMouseMoved, x0, y0)
-        time.sleep(0.05)
-        post(Quartz.kCGEventLeftMouseDown, x0, y0)
-        steps = 24
-        for i in range(1, steps + 1):
-            t = float(i) / steps
-            post(Quartz.kCGEventLeftMouseDragged, x0 + (x1 - x0) * t, y0 + (y1 - y0) * t)
-            time.sleep(0.008)
-        post(Quartz.kCGEventLeftMouseUp, x1, y1)
-        log("INFO", "已 HID 拖拽缩放 %sx%s → %sx%s" % (int(ow), int(oh), int(tw), int(th)))
-        return True
-    except Exception as e:
-        log("WARN", "HID 拖拽缩放失败：%s" % e)
-        return _hid_drag_resize_ctypes(ox, oy, ow, oh, tw, th)
-
-
-def _hid_drag_resize_ctypes(ox, oy, ow, oh, tw, th):
-    try:
-        import ctypes
-        import ctypes.util
-        path = ctypes.util.find_library("CoreGraphics") or "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics"
-        cg = ctypes.CDLL(path)
-
-        class CGPoint(ctypes.Structure):
-            _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double)]
-
-        cg.CGEventCreateMouseEvent.restype = ctypes.c_void_p
-        cg.CGEventCreateMouseEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint32, CGPoint, ctypes.c_uint32]
-        cg.CGEventPost.argtypes = [ctypes.c_uint32, ctypes.c_void_p]
-        # event types
-        moved, down, drag, up = 5, 1, 6, 2
-        hid_tap = 0
-
-        def post(etype, x, y):
-            ev = cg.CGEventCreateMouseEvent(None, etype, CGPoint(x, y), 0)
-            if ev:
-                cg.CGEventPost(hid_tap, ev)
-
-        x0 = float(ox) + float(ow) - 2.0
-        y0 = float(oy) + float(oh) - 2.0
-        x1 = float(ox) + float(tw) - 2.0
-        y1 = float(oy) + float(th) - 2.0
-        bring_front()
-        time.sleep(0.08)
-        post(moved, x0, y0)
-        time.sleep(0.05)
-        post(down, x0, y0)
-        for i in range(1, 25):
-            t = float(i) / 24.0
-            post(drag, x0 + (x1 - x0) * t, y0 + (y1 - y0) * t)
-            time.sleep(0.008)
-        post(up, x1, y1)
-        log("INFO", "已 ctypes HID 拖拽缩放 → %sx%s" % (int(tw), int(th)))
-        return True
-    except Exception as e:
-        log("WARN", "ctypes 拖拽失败：%s" % e)
-        return False
-
-
-def ensure_mirror_large(min_h=None, min_w=None, max_zoom=6, to_max=False):
-    """窗口偏小时：优先 ⌘+/⌘0 缩放，再 AX/拖拽改尺寸。"""
-    info = window_info()
-    if not info:
-        return False
-    ow, oh = float(info["outer"][2]), float(info["outer"][3])
-    landscape = ow >= oh
-    if min_h is None:
-        min_h = 480 if landscape else MIRROR_MIN_H
-    if min_w is None:
-        min_w = 900 if landscape else MIRROR_MIN_W
-    min_h = int(min_h)
-    min_w = int(min_w)
-    if (not to_max) and oh >= min_h and ow >= min_w:
-        log("INFO", "镜像窗口尺寸 OK：%sx%s" % (int(ow), int(oh)))
-        return True
-
-    if landscape:
-        tw, th = MIRROR_TARGET_LAND
-    else:
-        tw, th = MIRROR_TARGET_PORT
-    if to_max:
-        tw, th = max(tw, min_w + 40), max(th, min_h + 40)
-
-    log("INFO", "镜像窗口偏小 %sx%s，正在放大（目标约 %sx%s）…" % (int(ow), int(oh), tw, th))
-    ensure_mirror_front(force=True)
-    time.sleep(0.12)
-
-    # 1) ⌘0 实际大小，再反复 ⌘+（对 iPhone 镜像最有效）
-    send_hotkey("cmd-0", focus=True)
-    time.sleep(0.35)
-    last = None
-    stable = 0
-    rounds = 16 if to_max else max(8, max_zoom)
-    for i in range(rounds):
-        info = window_info()
+    for _ in range(12):
         if not info:
+            return None
+        cw, ch = info["outer"][2:]
+        ratio = min(w / cw, h / ch)
+        if abs(1 - ratio) < 0.05:
             break
-        ow, oh = float(info["outer"][2]), float(info["outer"][3])
-        cur = (int(ow), int(oh))
-        if (not to_max) and oh >= min_h and ow >= min_w:
-            log("INFO", "镜像窗口已放大到 %sx%s" % cur)
-            return True
-        if to_max and ow >= tw - 20 and oh >= th - 20:
-            log("INFO", "镜像窗口已到目标附近 %sx%s" % cur)
-            return True
-        if cur == last:
-            stable += 1
-            if stable >= 2:
-                break
-        else:
-            stable = 0
-            last = cur
-        send_hotkey("cmd-+", focus=True)
-        time.sleep(0.32)
-        info2 = window_info()
-        if info2:
-            log("INFO", "⌘+ %s → %sx%s" % (i + 1, int(info2["outer"][2]), int(info2["outer"][3])))
-
-    info = window_info()
-    if info:
-        ow, oh = float(info["outer"][2]), float(info["outer"][3])
-        if oh >= min_h and ow >= min_w:
-            log("INFO", "镜像窗口已放大到 %sx%s" % (int(ow), int(oh)))
-            return True
-
-    # 2) AX / HID 拖拽兜底
-    got = set_mirror_window_size(tw, th)
-    time.sleep(0.3)
-    info = window_info()
-    if info:
-        ow, oh = float(info["outer"][2]), float(info["outer"][3])
-        log("INFO", "设置/拖拽后：%sx%s（回报 %s）" % (int(ow), int(oh), got or "-"))
-        if oh >= min_h and ow >= min_w:
-            return True
-
-    log("WARN", "镜像仍偏小 %sx%s。可手动：显示→放大，或运行 python3 mirror_keeper.py --mirror-enlarge"
-        % (int(ow), int(oh)))
-    return False
+        if not send_hotkey("cmd-+" if ratio > 1 else "cmd--") or not sleep_wait(0.25):
+            return None
+        info = window_info()
+        if not info or info["outer"][2:] == (cw, ch):
+            break
+        nw, nh = info["outer"][2:]
+        if (min(w / nw, h / nh) - 1) * (ratio - 1) <= 0:
+            break
+    return info["outer"][2:] if info else None
 
 
 def ensure_mirror_max():
-    """尽量放大镜像窗口。"""
-    ensure_mirror_front(force=True)
     return ensure_mirror_large(to_max=True)
 
 
@@ -3611,9 +3436,8 @@ def send_text(text, focus=False):
     pid = get_mirror_pid()
     if not pid:
         return False
-    if focus:
-        bring_front()
-        time.sleep(0.2)
+    if focus and not _prepare_directed_input():
+        return False
     code, out, err = run_cmd([CLICK_BIN, "--type-text", str(pid), text], timeout=20)
     if code != 0:
         log("WARN", "模拟输入失败: %s" % (err or out))
@@ -3681,6 +3505,38 @@ def joined_ocr(items):
     return "".join((i.get("text") or "") for i in (items or [])).replace(" ", "")
 
 
+def _phone_headings(items):
+    # 快 OCR 会把「Siri 建议」读作「Siri Ili」，也常常漏掉搜索框。
+    headings = [i for i in items if i.get("x", 1) < .32 and i.get("y", 1) < .235]
+    siri = any(re.match(r"^siri", i.get("text", "").strip(), re.I) for i in headings)
+    clock = any(re.match(r"^\d{1,2}[:：]\d{2}", i.get("text", "")) for i in headings)
+    return siri, clock
+
+
+def _sideways_phone_items():
+    """复用当前帧，常见方向已经找到标题、时钟或桌面时无需再跑一次 OCR。"""
+    for angle in (-90, 90):
+        items = ocr_roi_items((0, 0, 1, 1), rotation=angle)
+        if any(_phone_headings(items)) or classify_phone_screen(items) in ("home", "search", "lock"):
+            return items
+    return []
+
+
+def _phone_entry(frame, items):
+    from scripts.match import phone_entry
+    siri, clock = _phone_headings(items)
+    if frame.width <= frame.height:
+        return phone_entry(frame, YANYUN_ICON, siri, clock)
+    for angle in (-90, 90):
+        state, point = phone_entry(frame.rotate(angle, expand=True), YANYUN_ICON, siri, clock)
+        if state:
+            if point:
+                x, y = point
+                point = (y, 1 - x) if angle == -90 else (1 - y, x)
+            return state, point
+    return None, None
+
+
 def classify_phone_screen(items, land=False, relaxed_home=False):
     """Classify OCR from the mirrored phone; relaxed mode is only for post-Home checks."""
     blob = joined_ocr(items)
@@ -3691,7 +3547,8 @@ def classify_phone_screen(items, land=False, relaxed_home=False):
     search_ok = ("搜索" in blob) or ("Search" in blob)
     if search_ok and (("取消" in blob) or ("Siri" in blob) or ("建议" in blob) or ("键盘" in blob)):
         return "search"
-    if search_ok and not land:
+    if any(re.match(r"^Siri", i.get("text", ""), re.I) and i.get("x", 1) < .32
+           and i.get("y", 1) < .235 for i in items):
         return "search"
     if contains_any(text, IN_APP_WORDS):
         return "app"
@@ -3707,20 +3564,37 @@ def classify_phone_screen(items, land=False, relaxed_home=False):
     # Only use orientation after checking explicit desktop app/widget labels.
     if land:
         return "app"
-    short = [n for n in names if 1 <= len((n or "").replace(" ", "")) <= 6]
-    if len(short) >= 6:
-        return "home"
-    if relaxed_home:
-        long_lines = [n for n in names if len((n or "").replace(" ", "")) >= 8]
-        if len(short) >= 2 and not long_lines:
-            return "home"
+    # 搜索结果也有很多短文本。仅凭数量不能认定已经返回桌面。
     return "app"
 
 
 def phone_screen_kind(relaxed_home=False):
-    return classify_phone_screen(
-        ocr_items(), land=is_landscape(), relaxed_home=bool(relaxed_home),
-    )
+    # 主屏幕快捷键发出后，旧缓存仍可能是游戏或匹配页。
+    if not capture_window(force=True):
+        return "unknown"
+    # 旋转动画的方窗里已经能读出桌面文案，但此时 ⌘2 可能被镜像丢弃。
+    try:
+        from PIL import Image
+        with Image.open(SCREENSHOT) as shot:
+            if max(shot.size) < min(shot.size) * 1.55:
+                return "rotating"
+    except (ImportError, OSError):
+        pass
+    land = is_landscape()
+    items = ocr_items(recapture=False)
+    if land and classify_phone_screen(items, land=True) not in ("home", "lock", "search"):
+        # 游戏在竖窗里横置时，退回桌面又可能在横窗里竖置。
+        items = _sideways_phone_items() or items
+    kind = classify_phone_screen(items, land=land, relaxed_home=relaxed_home)
+    try:
+        from PIL import Image
+        with Image.open(SCREENSHOT) as frame:
+            entry, _ = _phone_entry(frame, items)
+        if entry:
+            return "home" if entry == "home" else "search"
+    except (ImportError, OSError):
+        pass
+    return kind
 
 
 def swipe_up_home():
@@ -3741,6 +3615,17 @@ def swipe_down_search():
     return silent_drag(start[0], start[1], end[0], end[1])
 
 
+def _settled_home_kind():
+    kind = phone_screen_kind(relaxed_home=True)
+    if kind in ("unknown", "app") and sleep_wait(.28):
+        kind = phone_screen_kind(relaxed_home=True)
+    for _ in range(4):
+        if kind != "rotating" or should_stop() or not sleep_wait(.3):
+            break
+        kind = phone_screen_kind(relaxed_home=True)
+    return kind
+
+
 def go_home(step=None):
     step = step or {}
     log("INFO", "触发 iPhone 镜像主屏幕控制")
@@ -3753,10 +3638,20 @@ def go_home(step=None):
         if should_stop():
             log("WARN", "已终止，中断回主屏幕")
             return False
-        if not send_hotkey(hotkey, focus=True):
+        if not send_hotkey(hotkey):
             return False
-        time.sleep(0.25)
-        kind = phone_screen_kind(relaxed_home=True)
+        if not sleep_wait(0.65):
+            return False
+        kind = _settled_home_kind()
+        # 从 Spotlight 启动的应用退回时可能先露出原搜索结果。
+        # 只有明确看见这层才收起它，不在未知页面补按。
+        if kind == "search" and not should_stop() and not capture_denied() and not screen_tcc_denied():
+            log("INFO", "已退出应用，收起手机搜索页")
+            if not send_hotkey(hotkey) or not sleep_wait(.65):
+                return False
+            kind = _settled_home_kind()
+        if should_stop() or screen_tcc_denied() or capture_denied():
+            return False
         log("INFO", "主屏幕控制后画面：%s" % kind)
         if kind == "home":
             set_phase("home")
@@ -3800,11 +3695,7 @@ def prepare_task_home():
 
 def open_search(step=None):
     log("INFO", "进入搜索页")
-    bring_front()
-    time.sleep(0.12)
-    send_hotkey("cmd-3", focus=True)
-    time.sleep(0.65)
-    return True
+    return send_hotkey("cmd-3") and sleep_wait(0.7)
 
 
 def match_app_item(items, keywords):
@@ -3901,7 +3792,7 @@ def find_continue_target(items=None):
     """定位「继续游戏」：OCR整词/竖排单字 → 模板 → 横竖屏兜底点。"""
     if items is None:
         items = ocr_items(accurate=True) if not capture_denied() else []
-    hit = match_vertical_phrase(items, "继续游戏")
+    hit = yanyun_phrase_hit(items, ["继续游戏"])
     if hit:
         fx = float(hit["x"]) + float(hit["w"]) / 2.0
         fy = float(hit["y"]) + float(hit["h"]) / 2.0
@@ -3965,7 +3856,8 @@ def swipe_page(direction, inset=0.18):
         x1, x2 = right, left
         dx = -900
     log("INFO", "向%s翻页" % ("右" if direction == "right" else "左"))
-    # 先点屏幕中下部，让镜像窗口吃到手势，再 Shift+滚轮横滑，最后 HID 拖一下
+    if not foreground_clicks.get():
+        return silent_drag(x1, mid_y, x2, mid_y)
     focus = point_in_window(0.5, 0.82)
     if focus:
         silent_click_at(focus[0], focus[1])
@@ -3983,9 +3875,13 @@ def type_search_and_open(config):
     if not name:
         return True
     log("INFO", "搜索并打开：%s" % name)
-    if not send_text(name, focus=True):
+    if not send_text(name):
         return False
-    time.sleep(0.65)
+    if not sleep_wait(0.75):
+        return False
+    if not foreground_clicks.get() or config.get("open_by_return"):
+        # 在 Spotlight 直接回车打开首个搜索结果，避免后台鼠标点不到。
+        return send_hotkey("return") and sleep_wait(0.9) and wake_game_after_open(config)
     # 有截屏才 OCR 点结果；否则直接回车打开第一个
     if ALLOW_SCREEN_CAPTURE and (not screen_tcc_denied()) and (not capture_denied()):
         hit = match_app_item(ocr_items(), keywords or [name])
@@ -4415,10 +4311,7 @@ def metrics_for_click(info):
         "x": info["outer"][0], "y": info["outer"][1],
         "w": info["outer"][2], "h": info["outer"][3],
     }
-    content = info.get("content_dict") or {
-        "x": info["content"][0], "y": info["content"][1],
-        "w": info["content"][2], "h": info["content"][3],
-    }
+    content = info.get("content_dict") or info.get("content") or outer
     prev = _last_metrics
     if prev and prev.shot_w > 0 and prev.shot_h > 0:
         sw, sh = prev.shot_w, prev.shot_h
@@ -4442,15 +4335,11 @@ def metrics_for_click(info):
 
 
 def tap_point(fx, fy, cg=None, step=None, source="tap"):
-    """点击：最终必须是屏幕绝对点 → postToPid / HID。
+    """用屏幕绝对点向指定镜像窗口发送操作。
 
     若传入 step（含 cg_x + outer 锚点），优先绝对 CG + 窗口位移。
-    回放路径禁止截图，否则会弹「脚本合集」录屏权限框把点击打断。
-    回放/校准复点强制 HID：镜像对 postToPid 常隔离，预览对了也不进游戏。
+    回放路径只读取窗口几何，不截图。
     """
-    need_hid = (source or "") in (
-        "replay", "calibrate", "record_verify", "resolve", "icon", "tap_text",
-    )
     info = log_window_geom("tap")
     if step:
         m = metrics_for_click(info)
@@ -4463,9 +4352,9 @@ def tap_point(fx, fy, cg=None, step=None, source="tap"):
         if not in_window_safe(fx2, fy2):
             log("WARN", "点击坐标过靠边，丢弃 %.3f, %.3f" % (fx2, fy2))
             return False
-        mode = coordlib.resolve_mode(step, m) + "+hid-nowarp"
+        mode = coordlib.resolve_mode(step, m) + ("+置前窗口" if foreground_clicks.get() else "+后台窗口")
         log_click(source or "replay", fx2, fy2, sx, sy, spx, spy, mode=mode)
-        return silent_click_screen(sx, sy, tag="(resolve)", force_hid=True)
+        return silent_click_screen(sx, sy, tag="(resolve)")
 
     # 普通脚本点击：有旧 metrics 就不强行截图
     m = current_metrics(info=info)
@@ -4483,7 +4372,7 @@ def tap_point(fx, fy, cg=None, step=None, source="tap"):
             sx, sy = coordlib.outer_to_screen(fx, fy, m)
         spx, spy = coordlib.screen_to_shot(sx, sy, m)
         log_click(source or "tap", fx, fy, sx, sy, spx, spy)
-        return silent_click_screen(sx, sy, force_hid=need_hid)
+        return silent_click_screen(sx, sy)
     pt = point_in_window(fx, fy)
     if not pt:
         return False
@@ -4492,7 +4381,7 @@ def tap_point(fx, fy, cg=None, step=None, source="tap"):
     else:
         sx, sy = pt
     log("INFO", "按整窗点击 fx=%.4f fy=%.4f → screen=%.1f,%.1f（无 metrics）" % (fx, fy, sx, sy))
-    return silent_click_screen(sx, sy, force_hid=need_hid)
+    return silent_click_screen(sx, sy)
 
 
 def active_recording_info():
@@ -4511,16 +4400,14 @@ def start_hand_recording(name=None):
     if _active_recording:
         return None, "已经在录制中"
     ensure_dirs()
-    rid = "rec_" + datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    rid = "rec_" + datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     folder = os.path.join(RECORD_DIR, rid)
-    shots = os.path.join(folder, "shots")
-    os.makedirs(shots, exist_ok=True)
+    os.makedirs(folder, exist_ok=False)
     display = (name or "").strip() or ("手点录制 " + datetime.datetime.now().strftime("%m-%d %H:%M"))
     _active_recording = {
         "id": rid,
         "name": display,
         "folder": folder,
-        "shots": shots,
         "steps": [],
         "started_at": datetime.datetime.now().isoformat(timespec="seconds"),
     }
@@ -4528,89 +4415,79 @@ def start_hand_recording(name=None):
     return _active_recording, ""
 
 
-def append_hand_click(fx=None, fy=None, cg=None, verify=False, outer=None, content=None):
-    """记一步：保存绝对 CG + 窗口锚点 + 截图像素。截图失败仍保存坐标。"""
+def append_hand_click(fx=None, fy=None, cg=None, verify=False, outer=None, content=None,
+                      pressed_at=None, end=None):
+    """只记录镜像内的相对点位和按下间隔，不截屏，不复点。"""
     rec = _active_recording
     if not rec:
-        return None, "当前没有在录制"
-    # 尽量截图；失败不挡录制（预览可后补）
-    got_shot = capture_window(force=False)
-    if not got_shot:
-        log("WARN", "录制本步截图失败，仍保存坐标（回放不依赖截图）")
-    info = window_info()
-    m = current_metrics(info=info) or refresh_metrics(info=info)
-    if not m and info:
-        m = metrics_for_click(info)
-    if not m:
-        return None, "无法建立坐标 metrics"
-    if cg and len(cg) >= 2:
-        sx, sy = float(cg[0]), float(cg[1])
-    elif fx is not None and fy is not None:
-        sx, sy = coordlib.outer_to_screen(float(fx), float(fy), m)
-    else:
-        return None, "缺少点击坐标"
-    fx2, fy2 = coordlib.screen_to_outer(sx, sy, m)
-    spx, spy = coordlib.screen_to_shot(sx, sy, m)
-    set_last_click(fx2, fy2, sx, sy, spx, spy, source="record")
-    idx = len(rec["steps"]) + 1
-    shot_name = "%03d.png" % idx
-    shot_path = os.path.join(rec["shots"], shot_name)
-    if got_shot and os.path.isfile(SCREENSHOT):
-        try:
-            shutil.copy2(SCREENSHOT, shot_path)
-            shutil.copy2(SCREENSHOT, LAST_SHOT)
-        except Exception as e:
-            log("WARN", "保存录制截图失败：%s" % e)
-            got_shot = False
-    outer_d = outer or (info["outer_dict"] if info else m.outer.as_dict())
-    content_d = content or (info["content_dict"] if info else m.content.as_dict())
-    if isinstance(outer_d, (list, tuple)):
-        outer_d = {"x": outer_d[0], "y": outer_d[1], "w": outer_d[2], "h": outer_d[3]}
-    if isinstance(content_d, (list, tuple)):
-        content_d = {"x": content_d[0], "y": content_d[1], "w": content_d[2], "h": content_d[3]}
-    step = {
-        "type": "tap_point",
-        "i": idx,
-        "fx": round(fx2, 4),
-        "fy": round(fy2, 4),
-        "space": "outer",
-        "cg_x": round(sx, 1),
-        "cg_y": round(sy, 1),
-        "outer": outer_d,
-        "content": content_d,
-        "shot": {
-            "file": shot_name if got_shot else "",
-            "w": m.shot_w,
-            "h": m.shot_h,
-            "scale_x": round(m.shot_scale_x, 4),
-            "scale_y": round(m.shot_scale_y, 4),
-            "origin_x": m.shot_origin_x,
-            "origin_y": m.shot_origin_y,
-            "space": m.shot_space,
-        },
-        "shot_px": round(spx, 1),
-        "shot_py": round(spy, 1),
-        "wait": 1.0,
-        "orient": "landscape" if is_landscape() else "portrait",
+        return None, "当前没有在录入"
+    if not outer:
+        outer = (window_info() or {}).get("outer_dict")
+    if not outer:
+        return None, "没有镜像窗口"
+    rect = coordlib.rect_from(outer)
+    if rect.w <= 0 or rect.h <= 0:
+        return None, "窗口尺寸无效"
+
+    def relative(point):
+        return (point[0] - rect.x) / rect.w, (point[1] - rect.y) / rect.h
+
+    if cg:
+        fx, fy = relative(cg)
+    if fx is None or fy is None or not in_window_safe(fx, fy):
+        return None, "忽略窗口边缘"
+    stamp = time.monotonic() if pressed_at is None else pressed_at
+    delay = 0.3 if "last_press" not in rec else min(600, max(0, stamp - rec["last_press"]))
+    item = {
+        "i": len(rec["steps"]) + 1, "type": "tap_point", "space": "outer",
+        "fx": round(fx, 5), "fy": round(fy, 5), "wait": round(delay, 2),
+        "orient": "landscape" if rect.w > rect.h else "portrait",
     }
-    step["shot_file"] = shot_name if got_shot else ""
-    rec["steps"].append(step)
-    steps_path = os.path.join(rec["folder"], "steps.json")
-    atomic_write_json(steps_path, {"steps": rec["steps"]})
-    log_click("record", fx2, fy2, sx, sy, spx, spy)
-    log("INFO", "录制第 %s 步 outer=%.4f,%.4f（%s，锚点已存）" % (
-        idx, fx2, fy2, step["orient"],
-    ))
-    if verify:
-        time.sleep(0.35)
-        ok = tap_point(fx2, fy2, step=step, source="record_verify")
-        step["verified"] = bool(ok)
-        atomic_write_json(steps_path, {"steps": rec["steps"]})
-    return step, ""
+    if end:
+        ex, ey = relative(end)
+        if not in_window_safe(ex, ey):
+            return None, "滑动终点过于靠边"
+        item.update(type="swipe", end_fx=round(ex, 5), end_fy=round(ey, 5))
+    rec["last_press"] = stamp
+    rec["steps"].append(item)
+    return item, ""
+
+
+def recording_folder(rid):
+    if not isinstance(rid, str) or not re.fullmatch(r"rec_[a-zA-Z0-9_-]+", rid):
+        return None
+    folder = os.path.join(RECORD_DIR, rid)
+    return None if os.path.islink(folder) else folder
+
+
+def normalize_actions(items):
+    if not isinstance(items, list) or not 1 <= len(items) <= 2000:
+        raise ValueError("请保留 1 至 2000 步操作")
+    result = []
+    for i, item in enumerate(items, 1):
+        if not isinstance(item, dict) or item.get("type", "tap_point") not in ("tap_point", "swipe"):
+            raise ValueError("第 %s 步类型无效" % i)
+        action = {"i": i, "type": item.get("type", "tap_point"), "space": "outer",
+                  "name": str(item.get("name") or "").strip()[:48]}
+        if item.get("space") == "phone":
+            action["space"] = "phone"
+        for prefix in (("", "end_") if action["type"] == "swipe" else ("",)):
+            x, y = float(item[prefix + "fx"]), float(item[prefix + "fy"])
+            if not in_window_safe(x, y):
+                raise ValueError("第 %s 步坐标过于靠边" % i)
+            action.update({prefix + "fx": round(x, 5), prefix + "fy": round(y, 5)})
+        delay = float(item.get("wait", 0.3))
+        if not 0 <= delay <= 600:
+            raise ValueError("第 %s 步间隔需在 0 到 600 秒之间" % i)
+        action["wait"] = round(delay, 2)
+        if item.get("orient") in ("landscape", "portrait"):
+            action["orient"] = item["orient"]
+        result.append(action)
+    return result
 
 
 def finish_hand_recording():
-    """结束录制，只落盘草稿，等用户选燕云/星穹铁道再正式保存。"""
+    """结束录入，先把草稿保存到本地。"""
     global _active_recording
     rec = _active_recording
     if not rec:
@@ -4633,90 +4510,75 @@ def finish_hand_recording():
         "steps": len(steps),
         "folder": rec["folder"],
         "pending": True,
+        "speed": rec.get("speed", 1),
     }
     atomic_write_json(os.path.join(rec["folder"], "draft.json"), draft)
     _active_recording = None
-    log("INFO", "录制草稿已就绪：%s，共 %s 步，请选择保存到燕云/星穹铁道" % (rec["name"], len(steps)))
+    log("INFO", "已创建草稿 %s，共 %s 步" % (rec["name"], len(steps)))
     return draft, ""
 
 
-def save_hand_recording(recording_id, name=None, group="yanyun"):
-    """把草稿正式保存到 configs/<分组>/。"""
-    rid = (recording_id or "").strip()
-    if not rid:
-        return None, "缺少录制 id"
-    folder = os.path.join(RECORD_DIR, rid)
-    if not os.path.isdir(folder):
-        return None, "找不到这次录制的数据"
-    steps, _ = load_recording_steps(rid)
+def save_hand_recording(recording_id, name=None, group="yanyun", actions=None, speed=1):
+    rid = recording_id
+    folder = recording_folder(rid)
+    if not folder or (not os.path.isfile(os.path.join(folder, "steps.json")) and not _find_config_by_id(rid)):
+        return None, "找不到录入内容"
+    try:
+        steps = normalize_actions(actions if actions is not None else load_recording_steps(rid)[0])
+        speed = float(speed)
+        if not 0.5 <= speed <= 3:
+            return None, "回放速度超出范围"
+    except (KeyError, ValueError, TypeError, OverflowError) as e:
+        return None, "操作参数有误 %s" % e
+    display = str(name or "").strip()[:60] or "新录入"
+    cfg = _find_config_by_id(rid)
+    if cfg and not (len(cfg.get("steps") or []) == 1 and cfg["steps"][0].get("recording_id") == rid):
+        return None, "该脚本还包含其他步骤，已保留原配置"
+    if not cfg:
+        cfg = {"id": rid, "group": "yanyun", "group_name": "燕云十六声",
+               "order": 50, "use_common": False, "keep_alive": False,
+               "steps": [{"type": "replay_recording", "name": "回放录入", "recording_id": rid,
+                          "verify": False, "required": True}]}
+    cfg.update(name=display, description="%s 步 · %g 倍速" % (len(steps), speed))
+    # 已保存的配置内嵌操作列表，一次原子写入即可同步名称、速度、顺序和坐标。
+    cfg["steps"][0].update(actions=steps, speed=speed)
+    ok, path = save_config(cfg)
+    if not ok:
+        return None, path
+    draft = Path(folder) / "draft.json"
+    if draft.exists():
+        draft.unlink()
+    return {"cfg": cfg, "path": path, "rel": os.path.relpath(path, ROOT), "group_name": cfg["group_name"]}, ""
+
+
+def recording_detail(rid):
+    folder = recording_folder(rid)
+    if not folder:
+        return None
+    cfg = _find_config_by_id(rid)
+    if cfg:
+        replay = next((s for s in cfg["steps"] if s.get("recording_id") == rid), None)
+        if not replay:
+            return None
+    else:
+        cfg = load_config_file(os.path.join(folder, "draft.json"))
+        if not cfg:
+            return None
+        replay = cfg
+    steps = replay.get("actions") or load_recording_steps(rid)[0]
     if not steps:
-        return None, "这次录制没有步骤"
-    group = (group or "yanyun").strip()
-    if group not in known_group_ids():
-        created, err = create_group(group)
-        if not created:
-            return None, err or "分组无效"
-        group = created["id"]
-    gname = group_display_name(group)
-    display = (name or "").strip() or ("手点 " + datetime.datetime.now().strftime("%m-%d %H:%M"))
-    cfg = {
-        "id": rid,
-        "group": group,
-        "group_name": gname,
-        "name": display,
-        "order": 50,
-        "description": "共 %s 步手点回放（只点坐标）" % len(steps),
-        "use_common": False,
-        "keep_alive": False,
-        "steps": [
-            {
-                "type": "replay_recording",
-                "name": "回放手点",
-                "recording_id": rid,
-                "wait": 1.0,
-                "verify": False,
-                "required": True,
-            }
-        ],
-    }
-    out_dir = os.path.join(CONFIG_DIR, group)
-    os.makedirs(out_dir, exist_ok=True)
-    out_path = os.path.join(out_dir, rid + ".json")
-    atomic_write_json(out_path, cfg)
-    atomic_write_json(
-        os.path.join(folder, "steps.json"), {"steps": steps, "name": display}
-    )
-    draft_path = os.path.join(folder, "draft.json")
-    if os.path.isfile(draft_path):
-        try:
-            os.remove(draft_path)
-        except Exception:
-            pass
-    rel = "configs/%s/%s.json" % (group, rid)
-    log("INFO", "已保存手点脚本 → %s（%s · %s，%s 步）" % (rel, gname, display, len(steps)))
-    return {"cfg": cfg, "path": out_path, "rel": rel, "group_name": gname}, ""
+        return None
+    return {"id": rid, "name": cfg.get("name"), "actions": steps, "speed": replay.get("speed", 1)}
 
 
 def discard_hand_recording(recording_id):
-    rid = (recording_id or "").strip()
-    if not rid:
-        return False, "缺少录制 id"
-    folder = os.path.join(RECORD_DIR, rid)
-    if not os.path.isdir(folder):
-        return False, "找不到这次录制"
-    # 若已正式保存过配置，一并删掉
-    for group in ("yanyun", "starrail"):
-        path = os.path.join(CONFIG_DIR, group, rid + ".json")
-        if os.path.isfile(path):
-            try:
-                os.remove(path)
-            except Exception:
-                pass
+    folder = recording_folder(recording_id)
+    if not folder or not os.path.isfile(os.path.join(folder, "draft.json")) or _find_config_by_id(recording_id):
+        return False, "仅能丢弃未保存的录入草稿"
     try:
         shutil.rmtree(folder)
-    except Exception as e:
-        return False, "删除失败：%s" % e
-    log("INFO", "已丢弃手点录制：%s" % rid)
+    except OSError as exc:
+        return False, str(exc)
     return True, ""
 
 
@@ -4735,7 +4597,9 @@ def cancel_hand_recording():
 
 
 def load_recording_steps(recording_id):
-    folder = os.path.join(RECORD_DIR, recording_id)
+    folder = recording_folder(recording_id)
+    if not folder:
+        return None, ""
     path = os.path.join(folder, "steps.json")
     if not os.path.isfile(path):
         return None, folder
@@ -4806,48 +4670,55 @@ def verify_recording_shot(expected_path, min_score=0.68, timeout=12, interval=0.
     return False, best
 
 
-def replay_recording(step):
-    rid = step.get("recording_id") or ""
-    steps, folder = load_recording_steps(rid)
-    if not steps:
-        log("WARN", "找不到录制内容：%s" % rid)
-        return False
-    wait = float(step.get("wait") if step.get("wait") is not None else 1.0)
-    total = len(steps)
-    log("INFO", "回放手点共 %s 步（优先 CG+位移；先置前镜像）" % total)
-    try:
-        ctrl = os.path.join(DATA_DIR, "overlay.lock")
-        with open(ctrl, "w") as f:
-            f.write("0")
-    except Exception:
-        pass
-    ensure_mirror_front(force=True)
-    ensure_mirror_large()
-    for item in steps:
-        if should_stop():
-            return False
-        while run_mode == "paused":
-            if should_stop():
-                return False
-            time.sleep(0.2)
-        idx = item.get("i") or 0
-        fx = float(item.get("fx") or 0.5)
-        fy = float(item.get("fy") or 0.5)
-        step_wait = float(item.get("wait") if item.get("wait") is not None else wait)
-        log("INFO", "回放 %s/%s：等 %.1fs 后点 outer=%.4f, %.4f" % (idx, total, step_wait, fx, fy))
-        if not sleep_wait(step_wait):
-            return False
-        # 兼容旧录制：shot 可能是字符串文件名
-        if isinstance(item.get("shot"), str):
-            item = dict(item)
-            item["shot_file"] = item.get("shot")
-        if not tap_point(fx, fy, step=item, source="replay"):
-            log("WARN", "第 %s 步点击失败" % idx)
-            return False
-        time.sleep(0.45)
-    log("INFO", "手点回放完成，共 %s 步" % total)
-    return True
+def phone_action_to_outer(item, outer):
+    result = dict(item, space="outer")
+    for prefix in ("", "end_"):
+        if prefix + "fx" in item:
+            result[prefix + "fx"] = (8 + (outer.w - 16) * item[prefix + "fx"]) / outer.w
+            result[prefix + "fy"] = (38 + (outer.h - 46) * item[prefix + "fy"]) / outer.h
+    return result
 
+
+def replay_recording(step):
+    steps = step.get("actions") or load_recording_steps(step.get("recording_id"))[0]
+    if not steps:
+        log("WARN", "找不到录入内容")
+        return False
+    speed = float(step.get("speed", 1))
+    if not 0.5 <= speed <= 3:
+        return False
+    last_press = None
+    for index, item in enumerate(steps, 1):
+        if not wait_if_paused():
+            return False
+        delay = float(item.get("wait", step.get("wait", 1))) / speed
+        elapsed = time.monotonic() - last_press if last_press is not None else 0
+        if not sleep_wait(max(0, delay - elapsed)):
+            return False
+        info = window_info()
+        if not info or (item.get("orient") and current_orientation(info) != item["orient"]):
+            log("WARN", "窗口丢失或横竖屏与录入不一致，停止回放")
+            return False
+        metrics = metrics_for_click(info)
+        if item.get("space") == "phone":
+            # iPhone 截图不含 Mac 的标题栏和圆角外框。
+            item = phone_action_to_outer(item, metrics.outer)
+        x, y = coordlib.resolve_screen(item, metrics)
+        if not in_window_safe(*coordlib.screen_to_outer(x, y, metrics)):
+            return False
+        last_press = time.monotonic()
+        log("INFO", "回放 %s/%s %s" % (index, len(steps), item.get("name") or ""))
+        if item.get("type") == "swipe":
+            if not in_window_safe(item["end_fx"], item["end_fy"]):
+                return False
+            end = coordlib.outer_to_screen(item["end_fx"], item["end_fy"], metrics)
+            ok = silent_drag(x, y, *end)
+        else:
+            ok = silent_click_screen(x, y, tag="(回放)", force_hid=True)
+        if not ok:
+            return False
+    log("INFO", "回放指令已发送，纯坐标模式不校验游戏画面")
+    return True
 
 
 def crop_account_image(box):
@@ -5085,7 +4956,7 @@ def read_role_name(step):
                     best_score = dist
                     best = it
             if best:
-                set_current_account(best.get("text"), best)
+                set_current_account(best.get("text"), None if rotated else best)
                 save_shot("role_name")
                 return True
         time.sleep(interval)
@@ -5266,31 +5137,33 @@ def tap_text(step):
     return not step.get("required", True)
 
 
-MOYU_STAGE_ORDER = (
-    "home", "search", "launching", "splash", "start_game", "announcement",
-    "continue_game", "online_confirm", "enter_game", "hud", "tongyou",
-    "zhige", "juezhanglin", "match_ready", "matching",
-)
-MOYU_STAGE_RANK = {state: index for index, state in enumerate(MOYU_STAGE_ORDER)}
 YANYUN_PLAYING_STATES = {"hud", "tongyou", "zhige", "juezhanglin", "match_ready", "matching"}
-YANYUN_SYSTEM_STATES = {"connecting", "connection_failed", "lock", "wrong_app"}
+YANYUN_SYSTEM_STATES = {"connecting", "connection_failed", "mirror_busy", "lock", "wrong_app"}
+# 列出操作后的合法页面。加载、连接、短暂空白只等待，不推进流程。
+LOGIN_PAGES = {"splash", "announcement", "continue_game", "enter_game", "start_game", "popup", "hud", "online_confirm"}
+MOYU_NEXT = {
+    "home": LOGIN_PAGES | {"search", "search_result"},
+    "search": LOGIN_PAGES | {"search_result"}, "search_result": LOGIN_PAGES,
+    "splash": LOGIN_PAGES - {"splash"},
+    "announcement": {"continue_game", "enter_game", "start_game", "popup", "hud"},
+    "continue_game": {"online_confirm", "enter_game", "start_game", "popup", "hud"},
+    "online_confirm": {"enter_game", "start_game", "popup", "hud"},
+    "start_game": {"enter_game", "continue_game", "popup", "hud"},
+    "enter_game": {"popup", "hud"}, "popup": {"hud", "continue_game"},
+    "hud": {"tongyou"}, "tongyou": {"zhige"},
+    "zhige": {"juezhanglin", "match_ready"}, "juezhanglin": {"match_ready"},
+    "match_ready": {"matching"},
+}
 
 
 def moyu_transition_status(previous, current):
-    """A confirmed earlier page is a new starting point, including after reconnect."""
-    if not previous:
-        return "initial"
-    if current == "unknown":
+    if current in ("unknown", "connecting", "launching"):
         return "pending"
-    if current == previous:
+    if previous == current:
         return "same"
-    before = MOYU_STAGE_RANK.get(previous)
-    after = MOYU_STAGE_RANK.get(current)
-    if before is not None and after is not None and after > before:
-        return "forward"
-    if current in MOYU_STAGE_RANK or current in YANYUN_SYSTEM_STATES:
-        return "resync"
-    return "invalid"
+    if not previous:
+        return "initial" if current in MOYU_NEXT or current == "matching" else "invalid"
+    return "forward" if current in MOYU_NEXT.get(previous, ()) else "invalid"
 
 
 def yanyun_phrase_hit(items, words):
@@ -5320,19 +5193,7 @@ def yanyun_phrase_hit(items, words):
     return None
 
 
-def shot_is_mostly_black(max_mean=22):
-    """开游戏后常见黑屏/加载；用缩略亮度判断，避免当 unknown 空转。"""
-    try:
-        from PIL import Image
-        if not (os.path.isfile(SCREENSHOT) and os.path.getsize(SCREENSHOT) > 1000):
-            return False
-        im = Image.open(SCREENSHOT).convert("L").resize((48, 28))
-        return (sum(im.getdata()) / float(48 * 28)) < float(max_mean)
-    except Exception:
-        return False
-
-
-def looks_like_announcement_page(items):
+def looks_like_announcement_page(items, land=False):
     """快 OCR 常把公告栏认成乱码：用关键词 + 版本号/日期列表兜底。"""
     items = items or []
     blob = joined_ocr(items)
@@ -5343,18 +5204,20 @@ def looks_like_announcement_page(items):
         return True
     has_ver = bool(re.search(r"\d\.\d\.\d", blob or ""))
     date_hits = len(re.findall(r"(?:1[0-2]|[1-9])/\d{1,2}", blob or ""))
-    if is_landscape() and has_ver and date_hits >= 2:
+    if land and has_ver and date_hits >= 2:
         return True
-    if is_landscape() and date_hits >= 3:
+    if land and date_hits >= 3:
         return True
     return False
 
 
-def moyu_progress(items):
+def moyu_progress(items, land=False):
     """Classify the visible page; blocking dialogs always outrank their underlay."""
     items = items or []
     blob = joined_ocr(items)
     # Do not use generic words such as 密码/重试/未找到 as phone-system evidence.
+    if contains_any(blob, ["已超时", "iPhone使用中", "iPhone正在使用", "iPhoneinuse", "timedout"]):
+        return "mirror_busy"
     if contains_any(blob, ["无法连接", "连接失败", "can'tconnect", "cannotconnect", "couldn'tconnect"]):
         return "connection_failed"
     if contains_any(blob, ["正在连接", "connecting"]):
@@ -5368,7 +5231,7 @@ def moyu_progress(items):
         "其他设备", "其它设备", "是否继续", "账号在别处登录",
     ]):
         return "online_confirm"
-    if looks_like_announcement_page(items) or match_app_item(items, [
+    if looks_like_announcement_page(items, land=land) or match_app_item(items, [
         "更新公告", "版本更新", "在线修复公告", "玩法内容", "游侠亲启",
         "不删档活动", "白露沾衣", "公告",
     ]):
@@ -5404,22 +5267,165 @@ def moyu_progress(items):
     home_words = [word for word in HOME_SCREEN_WORDS if word != "设置"]
     if match_app_item(items, home_words):
         return "home"
-    if is_landscape():
-        if find_splash_slogan():
-            return "splash"
-        menu = find_hud_menu()
-        if menu:
-            return "hud"
     if is_wrong_app(items):
         return "wrong_app"
-    # 横屏黑屏：当开屏/加载，点一下唤醒
-    if is_landscape() and shot_is_mostly_black():
-        return "splash"
-    # 横屏 + 返回键图标：多半卡在公告
-    if is_landscape() and find_back_button(min_score=0.55):
-        return "announcement"
-    # Short snippets of unrecognized game text are not proof of a phone desktop.
     return "unknown"
+
+
+# 越靠后的菜单越优先。ID、角色菜单等常驻标志不能盖过当前打开的子页面。
+JZ_MARKERS = (
+    ("matching", JZ_EXIT, 0.72, (0.42, 0.60, 0.58, 0.40)),
+    ("match_ready", JZ_START, 0.72, (0.42, 0.60, 0.58, 0.40)),
+    ("juezhanglin", JZ_JUEZHANGLIN, 0.72, (0.0, 0.05, 0.78, 0.90)),
+    ("zhige", JZ_ZHIGE, 0.70, (0.30, 0.64, 0.36, 0.24)),
+    ("tongyou", JZ_TONGYOU, 0.72, (0.60, 0.40, 0.38, 0.45)),
+    ("hud", JZ_CHAR_MENU, 0.76, (0.72, 0.0, 0.28, 0.34)),
+)
+
+
+def _read_region(frame):
+    """精确 OCR 只读取已经截到的局部。失败时不允许猜测按钮。"""
+    with tempfile.TemporaryDirectory(prefix="jz-ocr-") as folder:
+        path = os.path.join(folder, "region.png")
+        frame.save(path)
+        return _ocr_file(path, accurate=True)
+
+
+def _online_confirm_point(frame):
+    """只有指定原句和同帧右侧「确认」同时出现才返回位置。"""
+    from PIL import Image, ImageOps
+    w, h = frame.size
+
+    def region(rect):
+        x, y, u, v = rect
+        patch = ImageOps.autocontrast(frame.crop((round(w*x), round(h*y), round(w*u), round(h*v))))
+        return patch.resize((patch.width * 2, patch.height * 2))
+
+    label = region((.315, .40, .675, .59))
+    button = region((.752, .622, .901, .751))
+    combined = Image.new("L", (label.width, label.height + button.height))
+    combined.paste(label, (0, 0))
+    combined.paste(ImageOps.invert(button), (0, label.height))
+    items = _read_region(combined)
+    upper = [i for i in items if _item_center(i)[1] * combined.height < label.height]
+    if not re.fullmatch(r"账号已在线[，,]是否继续登录[？?]", joined_ocr(upper)):
+        return None
+    for i in items:
+        x, y = _item_center(i)
+        fx = x * combined.width / button.width
+        fy = (y * combined.height - label.height) / button.height
+        if i["text"].strip() == "确认" and .25 < fx < .88 and .15 < fy < .86:
+            return .752 + fx * .149, .622 + fy * .129
+    return None
+
+
+def _yanyun_frame_target(state, goal, deadline, rotated=False, items=None):
+    """只用这一帧补充 OCR。返回页面和可点的 outer 坐标，不在识别时操作手机。"""
+    if state in YANYUN_SYSTEM_STATES - {"wrong_app"} or state in (
+        "enter_game", "start_game",
+        "launching", "splash",
+    ):
+        return state, None
+    try:
+        from PIL import Image
+        from scripts.match import cv2, match_templates, popup_close, confirmation_dialog
+        if cv2 is None:
+            return "vision_unavailable", None
+        with Image.open(SCREENSHOT) as image:
+            frame = image.convert("L")
+    except (ImportError, OSError) as exc:
+        log("WARN", "无法读取模板或当前帧 %s" % exc)
+        return "vision_unavailable", None
+
+    def to_outer(fx, fy, phone=False):
+        if rotated and not phone:
+            fx, fy = 1 - fy, fx
+        m = current_metrics()
+        if m:
+            sx, sy = coordlib.shot_norm_to_screen(fx, fy, m)
+            fx, fy = coordlib.screen_to_outer(sx, sy, m)
+        if not in_window_safe(fx, fy):
+            return None
+        return fx, fy
+
+    if state in ("home", "search", "unknown", "wrong_app") and items is not None:
+        entry, point = _phone_entry(frame, items)
+        if entry:
+            return entry, to_outer(*point, phone=True) if point else None
+    if state in ("home", "search", "wrong_app"):
+        return state, None
+
+    # 镜像有时保留竖窗，游戏却顺时针横置。先转正识别，点击前反变换。
+    if rotated:
+        frame = frame.transpose(Image.Transpose.ROTATE_90)
+    if confirmation_dialog(frame):
+        point = _online_confirm_point(frame)
+        if point:
+            return "online_confirm", to_outer(*point)
+        return "confirmation", None
+    if state == "online_confirm":
+        return "confirmation", None
+
+    def cancelled():
+        return should_stop() or time.monotonic() >= deadline
+
+    def locate(path, score=0.72, roi=None):
+        if cancelled():
+            return None
+        hit, _, _ = match_templates(
+            frame, [path], score, roi, cancelled=cancelled, rotated=rotated,
+        )
+        if not hit:
+            return None
+        confidence, fx, fy = hit[:3]
+        log("INFO", "图标命中 %s score=%.3f" % (os.path.basename(path), confidence))
+        return to_outer(fx, fy)
+
+    close = popup_close(frame)
+    target = to_outer(*close) if close else None
+    if target:
+        return "popup", target
+    if state == "announcement":
+        return state, locate(BACK_CHEVRON_LAND)
+    if state == "continue_game":
+        return state, locate(CONTINUE_LABEL_LAND)
+    if state == "unknown":
+        if locate(SPLASH_SLOGAN_LAND):
+            return "splash", None
+        if sum(frame.resize((48, 28)).getdata()) < 22 * 48 * 28:
+            return "launching", None
+        target = locate(CONTINUE_LABEL_LAND)
+        if target:
+            return "continue_game", target
+    if goal == "playing" and state in YANYUN_PLAYING_STATES:
+        return state, None
+    for page, path, score, roi in JZ_MARKERS:
+        target = locate(path, score, roi)
+        if page in ("matching", "match_ready") and (target or state == page):
+            # 其他玩法有同款按钮，开始匹配和关闭应用都要确认当前玩法。
+            if page == "matching" and not target:
+                # 聊天或提示里的「匹配中」不能单独触发关闭应用。
+                if not any((item.get("text") or "").replace(" ", "") in ("退出匹配", "取消匹配")
+                           and _item_center(item)[0] > .42 and _item_center(item)[1] > .60
+                           for item in (items or [])):
+                    return "unknown", None
+            if not locate(JZ_JUEZHANGLIN, 0.72, (0.0, 0.05, 0.78, 0.90)):
+                return "unexpected", None
+            return page, target
+        if target:
+            return page, target
+        if page == "hud" and goal == "matching" and locate(HUD_MENU_LAND, .86):
+            # 有完整的游戏操作区，却没有正常路径需要的角色入口。
+            # 仅出现左下角 ID 的加载帧仍需等待，不能在这里提前中止。
+            return "missing_menu", None
+        # 文字已确认当前页，不再退回其下方的旧菜单。
+        if state == page:
+            return state, None
+    if locate(JZ_ID, 0.90, (0.0, 0.84, 0.42, 0.16)) or (goal == "playing" and locate(HUD_MENU_LAND)):
+        return "hud", None
+    # 角色面板也有相同返回标，先排除游戏内的菜单。
+    target = locate(BACK_CHEVRON_LAND)
+    return ("announcement", target) if target else (state, None)
 
 
 def _wake_moyu_screen(clicks=1, wait_after=1.0):
@@ -5438,7 +5444,7 @@ def _wake_moyu_screen(clicks=1, wait_after=1.0):
 
 
 def _yanyun_click(point, tag):
-    if not point:
+    if not point or should_stop() or not in_window_safe(*point):
         return False
     screen = point_in_window(point[0], point[1])
     return bool(screen and silent_click_screen(
@@ -5457,67 +5463,55 @@ def _yanyun_button_hit(items, words):
     return match_app_item_precise(buttons, words) or yanyun_phrase_hit(fragments, words)
 
 
-def _yanyun_page_action(state, items, step):
+def _yanyun_page_action(state, items, target=None):
     """Perform one action on the confirmed page, using the current OCR boxes."""
-    if state in ("home", "search"):
-        if state == "home" and not open_search():
-            return False
-        if state == "search" and not send_hotkey("cmd-a", focus=True):
-            return False
-        return type_search_and_open({
-            "search": "燕云十六声", "keywords": ["燕云十六声", "燕云十六", "燕云"],
-            "wake_after_open": False,
-        })
+    if state == "home":
+        return open_search()
+    if state == "search":
+        # 先确认搜索结果。即使输入工具返回成功，镜像后台也可能根本没收到字。
+        return (send_hotkey("cmd-a", focus=True) and sleep_wait(.10)
+                and send_text("燕云十六声"))
+    if state == "search_result":
+        return bool(target and send_hotkey("return", focus=True))
+    if state == "online_confirm":
+        return bool(target and _yanyun_click(target, "(确认继续登录)"))
     if state == "lock":
         return unlock_if_needed()
     if state == "splash":
         return _wake_moyu_screen(clicks=1, wait_after=0.8)
+    if state == "popup":
+        return _yanyun_click(target, "(close popup)")
     if state == "announcement":
-        icon = find_corner_back()
-        if not icon:
+        if not target:
             log("WARN", "公告页没识别到右上角返回标")
             return False
-        log("INFO", "关公告：点右上角返回标 %.3f,%.3f" % (icon[0], icon[1]))
-        return _yanyun_click((icon[0], icon[1]), "(close announcement)")
+        return _yanyun_click(target, "(close announcement)")
     if state == "continue_game":
         account, box = username_near(items)
         if account:
             set_current_account(account, box)
-        icon = find_continue_label()
-        if icon:
-            log("INFO", "点继续游戏 %.3f,%.3f" % (icon[0], icon[1]))
-            return _yanyun_click((icon[0], icon[1]), "(continue game)")
+        if target:
+            return _yanyun_click(target, "(continue game)")
         hit = yanyun_phrase_hit(items, ["继续游戏"])
         if not hit:
             log("WARN", "没识别到「继续游戏」")
             return False
         point = ocr_hit_to_outer(hit)
         return _yanyun_click(point, "(continue game)")
-    if state in ("online_confirm", "enter_game", "start_game"):
+    if state in ("enter_game", "start_game"):
         words = {
-            "online_confirm": ["继续登录", "确认登录", "继续", "确定", "确认"],
             "enter_game": ["进入江湖", "进入游戏"],
             "start_game": ["开始游戏"],
         }[state]
         hit = _yanyun_button_hit(items, words)
         if hit:
             point = ocr_hit_to_outer(hit)
-        elif state == "online_confirm":
-            point = [0.32, 0.84] if is_portrait_window() else [0.84, 0.68]
         else:
-            point = continue_fallback_point()
+            return False
         return _yanyun_click(point, "(" + state + ")")
     if state == "hud":
-        icon = find_hud_menu()
-        if icon:
-            log("INFO", "点左下角菜单 %.3f,%.3f" % (icon[0], icon[1]))
-            return _yanyun_click((icon[0], icon[1]), "(moyu menu)")
-        calibrated = resolve_moyu_tap("menu")
-        point = ((calibrated[0], calibrated[1]) if calibrated else (
-            step.get("menu_point_port") or [0.9265, 0.9122]
-            if is_portrait_window() else step.get("menu_point_land") or [0.19, 0.94]
-        ))
-        return _yanyun_click(point, "(moyu menu)")
+        # 左下角四格是外显快捷键，只点识别到的右上角角色图标。
+        return _yanyun_click(target, "(char menu)")
     action_labels = {
         "tongyou": (["同游"], "tongyou"),
         "zhige": (["止戈"], "zhige"),
@@ -5525,78 +5519,44 @@ def _yanyun_page_action(state, items, step):
         "match_ready": (["开始匹配"], "start_match"),
     }
     words, key = action_labels[state]
+    if target:
+        return _yanyun_click(target, "(" + key + ")")
     hit = _yanyun_button_hit(items, words)
     if hit:
         return _yanyun_click(ocr_hit_to_outer(hit), "(" + key + ")")
-    calibrated = resolve_moyu_tap(key)
-    if calibrated:
-        return tap_point(calibrated[0], calibrated[1], step=calibrated[2], source="yanyun_flow")
     return False
 
 
-def ocr_roi_items(roi):
-    """只识别截图里的一块，坐标换回整张图。"""
-    if not ensure_ocr_bin():
+def ocr_roi_items(roi, rotation=0):
+    """在转正后的画面裁局部，只给 OCR 传所需区域。坐标相对转正后的整图。"""
+    if not ensure_ocr_bin() or capture_denied():
         return []
-    if not (os.path.isfile(SCREENSHOT) and os.path.getsize(SCREENSHOT) > 1000):
+    try:
+        from PIL import Image
+        x, y, w, h = roi
+        dst = os.path.join(DATA_DIR, "ocr_roi.png")
+        with Image.open(SCREENSHOT) as image:
+            frame = image.convert("L")
+        if rotation:
+            frame = frame.rotate(rotation, expand=True)
+        width, height = frame.size
+        region = frame.crop((round(x * width), round(y * height),
+                             round((x + w) * width), round((y + h) * height)))
+        if region.width < 500:
+            region = region.resize((region.width * 3, region.height * 3), Image.BILINEAR)
+        region.save(dst)
+    except (ImportError, OSError, ValueError) as exc:
+        log("WARN", "读取局部画面失败：%s" % exc)
         return []
-    x, y, w, h = [float(v) for v in roi]
-    dst = os.path.join(DATA_DIR, "ocr_roi.png")
-    code, _out, _err = run_cmd([
-        OCR_BIN, "--crop", SCREENSHOT, dst, str(x), str(y), str(w), str(h),
-    ], timeout=6)
-    if code != 0:
-        return []
-    code, out, err = run_cmd([OCR_BIN, "--boxes", dst], timeout=8)
-    if code != 0:
-        return []
-    items = []
-    for line in (out or "").splitlines():
-        parts = line.split("\t")
-        if len(parts) < 5:
-            continue
-        try:
-            items.append({
-                "text": parts[0].strip(),
-                "x": x + float(parts[1]) * w,
-                "y": y + float(parts[2]) * h,
-                "w": float(parts[3]) * w,
-                "h": float(parts[4]) * h,
-            })
-        except Exception:
-            continue
+    items = _ocr_file(dst)
+    for item in items:
+        item.update(x=x + item["x"] * w, y=y + item["y"] * h,
+                    w=item["w"] * w, h=item["h"] * h)
     return items
 
 
-def _wait_marker(path, roi, timeout, min_score=0.70):
-    """找图标。第一次没认到先点屏幕中间，把屏保点掉，再继续认。"""
-    end = time.monotonic() + max(0.5, float(timeout))
-    woke = False
-    while time.monotonic() < end:
-        if not wait_if_paused():
-            return None
-        hit = find_icon(path, min_score, roi=roi)
-        if hit:
-            return hit
-        if not woke:
-            woke = True
-            log("INFO", "没识别到，点一下屏幕中间退出屏保")
-            if not _wake_moyu_screen(clicks=1, wait_after=0.7):
-                return None
-            continue
-        if not sleep_wait(0.35):
-            return None
-    return None
-
-
-def _click_marker(hit, tag):
-    if not hit:
-        return False
-    return _yanyun_click((hit[0], hit[1]), tag)
-
-
-def _read_role_from_panel(bottom_id):
-    items = ocr_roi_items((0.55, 0.0, 0.42, 0.38))
+def _read_role_from_panel(bottom_id, rotated=False):
+    items = ocr_roi_items((0.55, 0.0, 0.42, 0.38), rotation=90 if rotated else 0)
     names = [it.get("text") for it in items if it.get("text")]
     if names:
         log("INFO", "角色页文字：%s" % "、".join(names[:16]))
@@ -5604,10 +5564,13 @@ def _read_role_from_panel(bottom_id):
     digits = re.sub(r"\D", "", bottom_id or "")
     for it in items:
         text = (it.get("text") or "").replace(" ", "")
+        got = re.sub(r"\D", "", text)
+        if not digits and len(got) >= 8:
+            digits = got
+            set_current_account(digits)
         if "角色编号" in text or ("角色" in text and "编" in text):
             anchor = it
             break
-        got = re.sub(r"\D", "", text)
         if digits and len(got) >= 6 and (digits[:6] in got or got[:6] in digits):
             anchor = it
             break
@@ -5639,418 +5602,384 @@ def _read_role_from_panel(bottom_id):
             best = it
     if not best:
         return ""
-    set_current_account(best.get("text"), best)
+    set_current_account(best.get("text"), None if rotated else best)
     return best.get("text") or ""
 
 
-def _open_tongyou_for_zhige(bottom_id, left):
-    """角色菜单没开时：点右上角角色图标，记下角色名，再点同游。"""
-    log("INFO", "找右上角角色菜单")
-    tongyou = find_icon(JZ_TONGYOU, 0.72, roi=(0.6, 0.4, 0.38, 0.45))
-    if not tongyou:
-        menu = _wait_marker(JZ_CHAR_MENU, (0.72, 0.0, 0.28, 0.34), min(12.0, left()))
-        if not menu or not _click_marker(menu, "(char menu)"):
-            log("WARN", "没点到右上角角色菜单")
-            return False
-        if not sleep_wait(1.0):
-            return False
-    else:
-        log("INFO", "角色菜单已经开着")
-
-    role = ""
-    role_end = time.monotonic() + min(6.0, left())
-    while time.monotonic() < role_end and not role:
-        role = _read_role_from_panel(bottom_id)
-        if role:
-            break
-        if not sleep_wait(0.4):
-            return False
-    if role:
-        log("INFO", "角色名已显示到脚本页：%s" % role)
-    elif bottom_id:
-        set_current_account(bottom_id)
-        log("WARN", "没读到角色名，脚本页先显示编号 %s" % bottom_id)
-
-    log("INFO", "找同游")
-    if not tongyou:
-        tongyou = _wait_marker(JZ_TONGYOU, (0.6, 0.4, 0.38, 0.45), min(12.0, left()), 0.72)
-    if not tongyou or not _click_marker(tongyou, "(tongyou)"):
-        log("WARN", "没点到同游")
-        return False
-    if not sleep_wait(1.2):
-        return False
-    return None
-
-
-def finish_juezhanglin(step):
-    """角色菜单 → 同游 → 止戈 → 觉障林 → 开始匹配，看到退出匹配后回桌面。"""
-    timeout = max(30.0, float(step.get("timeout") or 180))
-    end = time.monotonic() + timeout
-
-    def left():
-        return max(3.0, end - time.monotonic())
-
-    id_items = ocr_roi_items((0.0, 0.86, 0.45, 0.14))
-    blob = "".join((it.get("text") or "") for it in id_items)
-    found = re.search(r"(\d{6,})", blob.replace(" ", ""))
-    bottom_id = found.group(1) if found else ""
-    log("INFO", "左下角角色 ID：%s" % (bottom_id or "已看到 ID 标记"))
-
-    log("INFO", "看是不是已经在同游页")
-    zhige_roi = (0.30, 0.64, 0.36, 0.24)
-    zhige = find_icon(JZ_ZHIGE, 0.72, roi=zhige_roi)
-    if not zhige:
-        log("INFO", "没看到止戈，点一下屏幕中间后再认")
-        if not _wake_moyu_screen(clicks=1, wait_after=0.7):
-            return False
-        zhige = find_icon(JZ_ZHIGE, 0.72, roi=zhige_roi)
-    if zhige:
-        log("INFO", "已经在同游页，直接点止戈")
-        if bottom_id:
-            set_current_account(bottom_id)
-    else:
-        opened = _open_tongyou_for_zhige(bottom_id, left)
-        if opened is False:
-            return False
-        zhige = None
-
-    if not zhige:
-        log("INFO", "找止戈")
-        zhige = _wait_marker(JZ_ZHIGE, (0.30, 0.64, 0.36, 0.24), min(16.0, left()), 0.70)
-    if not zhige or not _click_marker(zhige, "(zhige)"):
-        log("WARN", "没点到止戈")
-        return False
-    if not sleep_wait(1.2):
+def vision_ready():
+    try:
+        from scripts.match import cv2
+        return cv2 is not None
+    except (ImportError, OSError):
         return False
 
-    log("INFO", "找觉障林")
-    lin = _wait_marker(JZ_JUEZHANGLIN, (0.0, 0.05, 0.78, 0.9), min(16.0, left()), 0.58)
-    if not lin or not _click_marker(lin, "(juezhanglin)"):
-        log("WARN", "没点到觉障林")
-        return False
-    if not sleep_wait(1.0):
-        return False
 
-    log("INFO", "找开始匹配")
-    start = _wait_marker(JZ_START, (0.42, 0.6, 0.58, 0.4), min(14.0, left()), 0.6)
-    if not start or not _click_marker(start, "(start match)"):
-        log("WARN", "没点到开始匹配")
-        return False
-    if not sleep_wait(1.0):
-        return False
+PAGE_NAMES = {
+    "home": "手机桌面", "search": "手机搜索页", "search_result": "燕云搜索结果",
+    "launching": "游戏加载页", "splash": "启动画面", "announcement": "游戏公告",
+    "continue_game": "继续游戏", "enter_game": "进入江湖", "start_game": "开始游戏",
+    "popup": "活动弹窗", "hud": "游戏主界面", "tongyou": "同游", "zhige": "止戈",
+    "juezhanglin": "觉障林", "match_ready": "开始匹配", "matching": "正在匹配",
+    "unknown": "未识别的画面", "wrong_app": "其他应用", "unexpected": "其他玩法",
+    "missing_menu": "游戏操作区，未见角色菜单",
+    "confirmation": "确认弹窗", "online_confirm": "账号已在线", "connecting": "镜像连接中",
+    "connection_failed": "镜像连接失败", "mirror_busy": "手机正在使用", "lock": "手机锁屏",
+}
 
-    log("INFO", "等同一位置变成退出匹配")
-    exit_hit = _wait_marker(JZ_EXIT, (0.42, 0.6, 0.58, 0.4), min(16.0, left()), 0.6)
-    if not exit_hit:
-        log("WARN", "没看到退出匹配")
-        return False
-    log("INFO", "已是退出匹配，匹配成功，回到桌面")
-    go_home()
-    return True
+
+def _moyu_issue(previous, state, reason):
+    """区分页面没变、加载中断和走错路线。只在这里生成面向用户的提示。"""
+    current = PAGE_NAMES.get(state, "未识别的页面")
+    last = PAGE_NAMES.get(previous, "启动")
+    if state == "missing_menu":
+        return report_problem("missing_menu", "当前画面没有角色菜单",
+                              "未找到正常路线需要的右上角角色入口，已停止本轮。等游戏恢复主界面后再运行。", "check")
+    if state in ("online_confirm", "confirmation"):
+        title = "账号已在线" if state == "online_confirm" else "游戏要求确认"
+        return report_problem(state, title, "未点击任何选项。请在镜像中打开游戏，处理弹窗后再运行。")
+    if state in ("wrong_app", "unexpected"):
+        return report_problem(state, "当前页面是" + current, "请从手机桌面或燕云主界面重新运行。")
+    if previous in ("home", "search", "search_result") and state in ("home", "search", "search_result", "unknown"):
+        if previous == "home":
+            title = "没有打开手机搜索页"
+        elif previous == "search":
+            title = "搜索框没有收到输入" if state == "search" else "没找到燕云十六声"
+        else:
+            title = "找到游戏后未能打开" if state != "unknown" else "游戏加载超时"
+        if not foreground_clicks.get() and state != "unknown":
+            return report_problem("search_input", title, "镜像可能忽略了后台输入。可在键鼠空闲时将镜像置前重试，不移动鼠标。", "focus")
+        return report_problem("launch_failed", title, "请确认镜像已连接，也可先打开燕云十六声，再从当前画面继续。")
+    if not previous and state == "unknown":
+        return report_problem("unknown_start", "没认出当前画面", "请确认镜像中显示手机桌面、搜索页或燕云主界面，再重试。")
+    if previous and state == previous:
+        if not foreground_clicks.get():
+            return report_problem("no_response", last + "没有响应", "页面没有变化，未重复点击。可在键鼠空闲时置前重试，不移动鼠标。", "focus")
+        return report_problem("no_response", last + "没有响应", "请检查镜像是否仍在连接，处理遮挡按钮的提示后重试。")
+    if state in ("unknown", "launching"):
+        return report_problem("load_timeout", last + "后未看到下一页", "画面加载或识别超时。等待游戏稳定后再运行。")
+    return report_problem("unexpected_page", last + "后出现" + current,
+                          "未执行后续点击。请从手机桌面或燕云主界面重试。")
 
 
 def run_moyu_flow(step):
-    """Resume login or matching from observations, with bounded recovery attempts."""
-    if not ensure_mirror_ready(wait_connected=False):
+    """只沿已知路径前进。每次操作后检查新页面，意外分支统一回桌面。"""
+    global run_problem
+    run_problem = None
+    set_phase("checking_mirror")
+    if should_stop() or screen_tcc_denied() or capture_denied() or not ALLOW_SCREEN_CAPTURE:
         return False
+    if not vision_ready():
+        return report_problem("vision", "缺少识图组件", "请按项目 SUMMARY.md 的维护说明安装识图组件。")
+    if not ensure_mirror_ready(wait_connected=False):
+        return report_problem("window", "没有找到镜像窗口", "请打开 iPhone 镜像，确认连接成功后重试。")
+    resize_pending = not ensure_mirror_large()
+    set_phase("checking_page")
     goal = step.get("goal") or "matching"
     if goal not in ("playing", "matching"):
-        log("WARN", "不支持的燕云流程目标：%s" % goal)
         return False
-    timeout = max(1.0, float(step.get("timeout") or 180))
-    interval = max(0.1, float(step.get("interval") or 1.0))
-    max_same = max(1, int(step.get("max_same_actions") or 4))
-    max_recoveries = max(0, int(step.get("max_recoveries", 3)))
-    launch_wait = max(5.0, float(step.get("launch_wait") or 45.0))
+    interval = max(0.1, float(step.get("interval") or 0.6))
     confirmations = max(2, int(step.get("stage_confirmations") or 2))
-    matching_confirmations = max(2, int(step.get("matching_confirmations") or 2))
-    transition_timeout = max(3.0, float(step.get("transition_timeout") or 8.0))
-    end = time.monotonic() + timeout
-    observed_state, observed_hits = "", 0
-    pending_from, pending_deadline = "", 0.0
-    action_state, same_actions = "", 0
-    corner_clicks = 0
-    continue_clicks = 0
-    last_wake = 0.0
-    state_since = time.monotonic()
-    settle_until = 0.0
-    recoveries = 0
-    saved_states = set()
-    action_states = set(MOYU_STAGE_ORDER) - {"launching", "matching"}
-    action_states.add("lock")
-    log("INFO", "从当前页面继续燕云流程，目标=%s；每个状态连续确认 %s 次" % (goal, confirmations))
+    matching_hits = max(2, int(step.get("matching_confirmations") or 2))
+    transition_wait = max(2, float(step.get("transition_timeout") or 8))
+    launch_wait = max(transition_wait, float(step.get("launch_wait") or 45))
+    end = time.monotonic() + max(1, float(step.get("timeout") or 180))
+    previous, observed, hits = "", "", 0
+    observed_target = None
+    observed_land = None
+    tried_suggestion = False
+    confirmed_login = False
+    state = "unknown"
+    bottom_id = ""
+    saved = set()
+    deadline = time.monotonic() + transition_wait
+    loading = False
+    log("INFO", "开始识别觉障林，每步连续确认 %s 帧" % confirmations)
 
-    def recover(reason, reconnect=False):
-        nonlocal recoveries, observed_state, observed_hits, pending_from
-        nonlocal pending_deadline, action_state, same_actions, settle_until, state_since
-        nonlocal corner_clicks, continue_clicks
-        if recoveries >= max_recoveries:
-            save_shot("yanyun_recovery_exhausted")
-            log("WARN", "自动恢复次数已用尽：%s" % reason)
+    def abort_path(reason):
+        if should_stop() or screen_tcc_denied() or capture_denied() or not has_window():
             return False
-        recoveries += 1
-        log("WARN", "自动恢复 %s/%s：%s" % (recoveries, max_recoveries, reason))
-        save_shot("yanyun_recover_%s" % recoveries)
-        if reconnect:
-            ok = restart_mirror()
-        else:
-            ok = go_home()
-            if not ok and not should_stop():
-                ok = restart_mirror()
-        if not ok:
-            return False
-        # Never trust an old app_phase or a prior task's home_ready flag.
-        observed_state, observed_hits = "", 0
-        pending_from, pending_deadline = "", 0.0
-        action_state, same_actions = "", 0
-        corner_clicks = 0
-        continue_clicks = 0
-        state_since = time.monotonic()
-        settle_until = state_since + transition_timeout
-        set_phase("connecting" if reconnect else "idle")
-        return True
+        if not run_problem:
+            _moyu_issue(previous, state, reason)
+        if _scheduled_run.get() and os.path.isfile(SCREENSHOT):
+            save_shot("moyu_interrupted")
+        log("WARN", "偏离正常路径，返回手机桌面并停止本轮。%s" % reason)
+        set_phase("returning_home")
+        returned = go_home({"attempts": 1})
+        set_phase("path_returned" if returned else "path_unconfirmed")
+        return False
 
     while time.monotonic() < end:
-        if not wait_if_paused():
+        if not wait_if_paused() or screen_tcc_denied() or capture_denied() or not ALLOW_SCREEN_CAPTURE:
             return False
-        if screen_tcc_denied() or capture_denied() or not ALLOW_SCREEN_CAPTURE:
-            log("WARN", "画面读取不可用，无法确认当前状态，停止本轮识别")
-            return False
-        if not has_window():
-            if not recover("镜像窗口丢失", reconnect=True):
-                return False
-            continue
-        if is_landscape():
-            corner = find_corner_back()
-            if corner and corner_clicks < 4:
-                corner_clicks += 1
-                log("INFO", "识别到右上角返回标，点击一次（%s/4） %.3f,%.3f score=%.2f" % (
-                    corner_clicks, corner[0], corner[1], corner[2],
-                ))
-                _yanyun_click((corner[0], corner[1]), "(corner back)")
-                observed_state, observed_hits = "", 0
-                if not sleep_wait(max(interval, 0.8)):
-                    return False
-                continue
-            if not corner:
-                corner_clicks = 0
-            label = find_continue_label()
-            if label and continue_clicks < 3:
-                continue_clicks += 1
-                log("INFO", "识别到继续游戏，点击一次（%s/3） %.3f,%.3f score=%.2f" % (
-                    continue_clicks, label[0], label[1], label[2],
-                ))
-                _yanyun_click((label[0], label[1]), "(continue game)")
-                observed_state, observed_hits = "", 0
-                settle_until = time.monotonic() + launch_wait
-                if not sleep_wait(max(interval, 0.8)):
-                    return False
-                continue
-            if not label:
-                continue_clicks = 0
-            seen_id = None
-            if goal == "matching" and type(ocr_items).__name__ == "function" and os.path.isfile(JZ_ID):
-                seen_id = find_icon(JZ_ID, 0.90, roi=(0.0, 0.84, 0.42, 0.16))
-                if seen_id:
-                    log("INFO", "左下角已有角色 ID，按觉障林步骤继续")
-                    return finish_juezhanglin(step)
-            # 返回标、继续游戏、角色 ID 都没有：多半是屏保盖住了
-            if not corner and not label and not seen_id and time.monotonic() - last_wake >= 8.0:
-                log("INFO", "横屏没识别到页面，点一下屏幕中间退出屏保")
-                if not _wake_moyu_screen(clicks=1, wait_after=0.7):
-                    return False
-                last_wake = time.monotonic()
-                observed_state, observed_hits = "", 0
-                continue
-        items = ocr_items(accurate=False)
-        # Capture may fail during the observation. Do not recover by blind clicks.
+        if not has_window() or not capture_window(force=True):
+            return report_problem("frame", "没有收到镜像画面", "请检查镜像连接和屏幕录制授权，再重试。")
+        land = is_landscape()
+        items = ocr_items(accurate=False, recapture=False)
         if screen_tcc_denied() or capture_denied() or should_stop():
             return False
-        state = moyu_progress(items)
+        state = moyu_progress(items, land=land)
+        if land and state == "unknown" and previous in ("", "home", "search", "search_result"):
+            items = _sideways_phone_items() or items
+            turned = moyu_progress(items)
+            if turned in ("home", "search"):
+                state = turned
+        target = None
+        if land or state in YANYUN_PLAYING_STATES or state in ("unknown", "home", "search", "wrong_app", "announcement", "continue_game", "online_confirm"):
+            state, target = _yanyun_frame_target(state, goal, end, not land, items)
+        if state == "online_confirm" and not (target and step.get("confirm_online_login") is True):
+            state, target = "confirmation", None
+        if should_stop() or screen_tcc_denied() or capture_denied():
+            return False
+        if state == "vision_unavailable":
+            return report_problem("vision", "无法读取镜像画面", "请检查镜像连接后重试。")
         now = time.monotonic()
-        if state == observed_state:
-            observed_hits += 1
+        if now >= end:
+            break
+        # 加载页可能先出现角色 ID，稍后才出现可点菜单。只有目标也稳定才计为同一页。
+        stable = (target is None and observed_target is None) or (
+            target is not None and observed_target is not None and
+            all(abs(a - b) <= .015 for a, b in zip(target, observed_target)))
+        if observed == state and observed_land == land and stable:
+            hits += 1
         else:
-            observed_state, observed_hits = state, 1
-            state_since = now
-            names = [item.get("text") for item in items if item.get("text")]
-            log("INFO", "当前页面：%s%s" % (state, "（%s）" % "、".join(names[:10]) if names else ""))
-        if state not in saved_states:
-            save_shot("moyu_state_" + state)
-            saved_states.add(state)
-        needed = matching_confirmations if state == "matching" else confirmations
-
-        if pending_from:
-            transition = moyu_transition_status(pending_from, state)
-            if transition in ("same", "pending"):
-                deadline = max(pending_deadline, settle_until) if state == "unknown" else pending_deadline
-                if now < deadline:
-                    if not sleep_wait(interval):
-                        return False
-                    continue
-                pending_from, pending_deadline = "", 0.0
-            elif observed_hits < needed:
+            observed, hits = state, 1
+            log("INFO", "当前页面 %s" % PAGE_NAMES.get(state, state))
+            if state not in saved:
+                save_shot("moyu_state_" + state)
+                saved.add(state)
+        observed_target, observed_land = target, land
+        needed = matching_hits if state == "matching" else confirmations
+        if state == "missing_menu":
+            # 等待短暂的控件渐入，始终不在这个页面执行点击。
+            needed = max(3, confirmations)
+        transition = moyu_transition_status(previous, state)
+        if state in ("connecting", "launching") and not loading and previous in ("", "home", "search", "search_result", "continue_game", "enter_game", "start_game"):
+            loading = True
+            deadline = now + launch_wait
+            set_phase("connecting" if state == "connecting" else "game_launching")
+        if hits < needed:
+            if not sleep_wait(min(interval, 0.2) if target or state in ("home", "search") else interval):
+                return False
+            continue
+        if resize_pending and state in ("home", "search", "search_result", "hud", "missing_menu",
+                                        "announcement", "continue_game"):
+            # 冷启动镜像时，连接页可能忽略 ⌘+。确认连上后只补一次，
+            # 无论是否达到目标大小，下一次操作都要基于新的两帧。
+            resize_pending = False
+            ensure_mirror_large()
+            observed, hits = "", 0
+            deadline += time.monotonic() - now
+            continue
+        if state in ("mirror_busy", "connection_failed", "lock", "connecting"):
+            if state != "connecting" or now >= deadline:
+                return report_problem(state, PAGE_NAMES[state], "请锁定 iPhone 并在 Mac 上重新连接镜像，再运行。")
+        if state == "missing_menu":
+            set_phase("checking_menu")
+        if transition == "invalid":
+            return abort_path("%s → %s" % (previous or "启动", state))
+        if state == "online_confirm" and confirmed_login and (
+                transition != "same" or now >= deadline - launch_wait + transition_wait):
+            report_problem("login_pending", "确认后仍显示登录提示",
+                           "本轮已点过一次确认。请查看登录状态，脚本不会重复点击。")
+            return abort_path("登录提示再次出现，不重复确认")
+        if goal == "matching" and state == "juezhanglin" and not target and not previous:
+            return abort_path("只识别到标题，未确认玩法卡片")
+        if transition in ("pending", "same") or (state in ("hud", "announcement") and not target and goal == "matching"):
+            if transition == "same" and state == "search" and target and not tried_suggestion:
+                # 输入丢失时，只有两帧都看见同一个游戏图标，才直接点这枚建议。
+                tried_suggestion = True
+                set_phase("opening_suggestion")
+                if not _yanyun_click(target, "(燕云搜索建议)"):
+                    return abort_path("建议图标未响应")
+                hits = 0
+                deadline = now + launch_wait
                 if not sleep_wait(interval):
                     return False
                 continue
-            else:
-                log("INFO", "重新同步页面：%s → %s（%s）" % (pending_from, state, transition))
-                pending_from, pending_deadline = "", 0.0
-
-        if state == "unknown":
-            if is_landscape():
-                # 已经在游戏横屏里。认不出就点一下中间退出屏保，再继续认，不退回桌面
-                if time.monotonic() - last_wake >= 8.0:
-                    log("INFO", "没识别到页面，点一下屏幕中间退出屏保")
-                    if not _wake_moyu_screen(clicks=1, wait_after=0.7):
-                        return False
-                    last_wake = time.monotonic()
-                    observed_state, observed_hits = "", 0
-                elif not sleep_wait(interval):
-                    return False
-                continue
-            if observed_hits >= confirmations and now >= max(settle_until, state_since + transition_timeout):
-                if not recover("当前页面暂时无法识别，返回桌面重新进入"):
-                    return False
-            elif not sleep_wait(interval):
+            if now >= deadline or (transition == "same" and state in ("home", "search", "search_result") and hits >= 3):
+                detail = "等待 %s 后的页面超时，当前为 %s" % (previous or "启动", state)
+                if transition == "same" and not foreground_clicks.get():
+                    detail += "。镜像可能忽略了后台点击，可选前台兼容后重试"
+                return abort_path(detail)
+            if not sleep_wait(max(interval, min(3.0, hits * 0.45))):
                 return False
             continue
-        if observed_hits < needed:
-            if not sleep_wait(interval):
-                return False
-            continue
-
-        if state in YANYUN_SYSTEM_STATES:
-            set_phase("connecting" if state in ("connecting", "connection_failed") else state)
-        elif state in ("home", "search"):
-            set_phase("home" if state == "home" else "spotlight_search")
-        else:
-            set_phase("game_" + state)
+        set_phase({"home": "opening_search", "search": "spotlight_search", "search_result": "opening_game"}.get(state, "game_" + state))
         if goal == "playing" and state in YANYUN_PLAYING_STATES:
-            log("INFO", "已连续确认进入游戏，登录完成（%s）" % state)
             return True
         if state == "matching":
-            log("INFO", "已连续确认进入匹配，关闭游戏后台")
-            return kill_game_background({"required": True, "cards": 1})
-        if state in ("connecting", "launching"):
-            if now - state_since >= launch_wait:
-                if not recover("连接/加载长时间未完成", reconnect=state == "connecting"):
-                    return False
-            elif not sleep_wait(interval):
-                return False
-            continue
-        if state in ("connection_failed", "wrong_app"):
-            if not recover("连接失败" if state == "connection_failed" else "当前在其他应用", reconnect=state == "connection_failed"):
-                return False
-            continue
-
-        if goal == "matching" and state == "hud":
-            # 主界面不点左下角四格（那是外显快捷），等角色 ID 后走觉障林步骤
-            if not sleep_wait(interval):
-                return False
-            continue
-        if state != action_state:
-            action_state, same_actions = state, 0
-        if same_actions >= max_same:
-            if not recover("页面 %s 操作后未变化" % state):
-                return False
-            continue
-        if state not in action_states:
-            if not recover("未配置的页面 %s" % state):
-                return False
-            continue
-        log("INFO", "根据当前页面 %s 执行下一步（第 %s 次）" % (state, same_actions + 1))
-        action = dict(step, _action_attempt=same_actions)
-        ok = _yanyun_page_action(state, items, action)
-        same_actions += 1
-        if should_stop():
+            if step.get("close_after_match") is True:
+                log("INFO", "已确认正在匹配，关闭燕云后台")
+                if kill_game_background(step):
+                    set_phase("game_closed")
+                    return True
+                return report_problem("close", "已匹配，未确认关闭游戏",
+                                      "请在镜像中按 ⌘2 查看燕云卡片。若仍在，竖屏向上滑，横屏朝卡片标题所在的一侧滑。请勿重复匹配。", "check")
+            log("INFO", "已确认正在匹配，返回手机桌面")
+            set_phase("returning_home")
+            return go_home() or report_problem("return", "已匹配，未确认返回桌面", "请先查看手机画面，避免重复匹配。", "check")
+        if state == "hud":
+            id_items = ocr_roi_items((0.0, 0.86, 0.45, 0.14), rotation=0 if land else 90)
+            found = re.search(r"\d{6,}", joined_ocr(id_items))
+            if found:
+                bottom_id = found.group()
+                set_current_account(bottom_id)
+        elif state == "tongyou":
+            _read_role_from_panel(bottom_id, rotated=not land)
+        if should_stop() or time.monotonic() >= end:
+            break
+        if not _yanyun_page_action(state, items, target):
+            return abort_path("未确认可操作目标 %s" % state)
+        if state == "online_confirm":
+            confirmed_login = True
+        previous, observed, hits = state, "", 0
+        loading = state in ("search_result", "continue_game", "online_confirm", "start_game", "enter_game")
+        deadline = time.monotonic() + (launch_wait if loading else transition_wait)
+        if loading:
+            set_phase("game_launching")
+        if not sleep_wait(.05 if state == "home" else interval):
             return False
-        if not ok:
-            log("WARN", "当前页面操作未成功，重新观察后再决定")
-        if not sleep_wait(interval):
-            return False
-        pending_from = state
-        pending_deadline = time.monotonic() + transition_timeout
-        if state in ("home", "search", "start_game", "continue_game", "enter_game"):
-            settle_until = time.monotonic() + launch_wait
-        observed_state, observed_hits = "", 0
-    save_shot("yanyun_flow_timeout")
-    log("WARN", "燕云状态流程超时，保留当前页面供下次继续")
-    return False
+    return abort_path("整体超时")
 
 
 def wait_match_and_kill(step):
-    """点开始匹配后：等到出现「退出匹配」/开始匹配消失，再杀游戏后台。"""
+    """旧配置也需要连续两帧匹配证据，按钮消失本身不能证明已开始。"""
     timeout = float(step.get("timeout") or 25)
     interval = float(step.get("interval") if step.get("interval") is not None else 1.0)
     ready = [k for k in (step.get("ready_when") or ["退出匹配"]) if k]
-    gone = [k for k in (step.get("gone_when") or ["开始匹配"]) if k]
-    log("INFO", "等待匹配态（看到「退出匹配」或「开始匹配」消失）后杀后台")
+    log("INFO", "等待连续确认匹配后关闭燕云后台")
     end = time.time() + timeout
-    ok = False
+    hits = 0
     while time.time() < end:
-        if not wait_if_paused():
+        if not wait_if_paused() or not ALLOW_SCREEN_CAPTURE or not capture_window(force=True):
             return False
-        items = ocr_items(accurate=True)
-        names = [i.get("text") for i in items if i.get("text")]
-        if names:
-            log("INFO", "识图: %s" % "、".join(names[:14]))
-        if match_app_item(items, ready):
-            ok = True
-            break
-        if gone and not match_app_item(items, gone) and match_app_item(items, ["匹配", "排队", "退出"]):
-            ok = True
-            break
-        time.sleep(interval)
-    if not ok:
-        log("WARN", "未确认进入匹配，仍尝试杀后台")
-    return kill_game_background(step)
+        items = ocr_items(accurate=True, recapture=False)
+        hits = hits + 1 if match_app_item(items, ready) and moyu_progress(items) == "matching" else 0
+        if hits >= 2:
+            return kill_game_background(step)
+        if not sleep_wait(interval):
+            return False
+    log("WARN", "未确认进入匹配，停止本轮")
+    return False
+
+
+def _switcher_card(frame):
+    """返回 (卡片状态, 转正所需角度)。同名文本、图标或空白单独出现都不够。"""
+    from PIL import Image
+    from scripts.match import cv2, np
+    if not cv2 or max(frame.size) < min(frame.size) * 1.55:
+        return "unknown", 0
+    with Image.open(YANYUN_ICON) as src:
+        needle = np.asarray(src.convert("L").crop((9, 3, 103, 97)))
+    other, uncertain = None, None
+    for angle in ((-90, 90) if frame.width > frame.height else (0,)):
+        upright = frame.rotate(angle, expand=True) if angle else frame
+        w, h = upright.size
+        region = upright.crop((0, 0, w, round(h * .30)))
+        thumb = np.asarray(region.resize((440, round(region.height * 440 / w)), Image.BILINEAR))
+        best = (0, 0, 0)
+        for width in range(20, 34):
+            icon = cv2.resize(needle, (width, width), interpolation=cv2.INTER_AREA)
+            _, score, _, (x, y) = cv2.minMaxLoc(cv2.matchTemplate(thumb, icon, cv2.TM_CCOEFF_NORMED))
+            best = max(best, (score, (x + width / 2) / 440, .30 * (y + width / 2) / thumb.shape[0]))
+        score, x, y = best
+        titles = [i for i in _read_region(region)
+                  if .235 < i["x"] < .385 and .10 < _item_center(i)[1] * .30 < .20
+                  and .03 < i["h"] < .095]
+        for title in titles:
+            if title["text"].replace(" ", "") == "燕云十六声":
+                if (score >= .75 and .19 < x < .31 and .02 < title["x"] - x < .085
+                        and abs(_item_center(title)[1] * .30 - y) < .018):
+                    return "yanyun", angle
+                uncertain = ("unknown", angle)
+        if score >= .74:
+            uncertain = ("other_position", angle)
+        # 另一方向的标题也可能被 OCR 当成短文本，先排除仍然可见的燕云图标。
+        if titles and not other:
+            other = ("different_card", angle)
+    return uncertain or other or ("unknown", 0)
+
+
+def _read_switcher():
+    from PIL import Image
+    if should_stop() or not capture_window(force=True):
+        return "unknown", 0
+    with Image.open(SCREENSHOT) as frame:
+        return _switcher_card(frame.convert("L"))
+
+
+def _switcher_after_shortcut():
+    """只在镜像仍显示桌面时补发一次 ⌘2。任何卡片都不得触发再次打开。"""
+    card = _read_switcher()
+    if card[0] != "unknown" or not sleep_wait(.3):
+        return card
+    card = _read_switcher()
+    if (card[0] != "unknown" or should_stop() or capture_denied() or screen_tcc_denied()
+            or _settled_home_kind() != "home"):
+        return card
+    log("INFO", "多任务没有打开，已确认仍在桌面，重新打开一次")
+    if not should_stop() and send_hotkey("cmd-2") and sleep_wait(.85):
+        return _read_switcher()
+    return "unknown", 0
+
+
+def _close_card_points(angle):
+    # 屏幕横置时，手机的上方可能在 Mac 窗口左边或右边。
+    return {-90: ((.62, .53), (.10, .53)), 90: ((.38, .47), (.90, .47)),
+            0: ((.5, .62), (.5, .10))}[angle]
 
 
 def kill_game_background(step=None):
-    """回主屏 → 上滑进多任务 → 上滑关掉卡片（杀游戏后台）。"""
-    step = step or {}
-    log("INFO", "杀掉游戏后台")
-    set_overlay_unlocked_for_clicks()
-    go_home()
-    if not sleep_wait(1.0):
+    """仅关闭已经验证过的燕云卡片。不碰其他应用，不退出 Mac 镜像进程。"""
+    if should_stop() or not ALLOW_SCREEN_CAPTURE or capture_denied() or screen_tcc_denied():
         return False
-    # 底部上滑打开多任务
-    info = window_info()
-    if not info:
-        log("WARN", "无窗口，无法杀后台")
-        return not (step.get("required", True) if step else True)
-    m = metrics_for_click(info) or current_metrics(info=info)
-    def drag_outer(x0, y0, x1, y1):
-        if m:
-            s0 = coordlib.outer_to_screen(x0, y0, m)
-            s1 = coordlib.outer_to_screen(x1, y1, m)
-        else:
-            ox, oy, ow, oh = info["outer"]
-            s0 = (ox + ow * x0, oy + oh * y0)
-            s1 = (ox + ow * x1, oy + oh * y1)
-        return silent_drag(s0[0], s0[1], s1[0], s1[1])
-
-    ensure_mirror_front(force=True)
-    log("INFO", "上滑打开多任务")
-    drag_outer(0.50, 0.96, 0.50, 0.42)
-    time.sleep(1.0)
-    # 登录冷启动只关最近的当前游戏卡片；旧脚本可继续按 cards=3 清多张。
+    set_phase("closing_game")
+    if not go_home({"attempts": 1}) or should_stop():
+        return False
+    set_phase("checking_card")
+    if not send_hotkey("cmd-2") or not sleep_wait(.85):
+        return False
+    verified = False
     try:
-        card_count = max(1, min(3, int(step.get("cards", 3))))
-    except (TypeError, ValueError):
-        card_count = 3
-    for fx in (0.50, 0.28, 0.72)[:card_count]:
-        if should_stop():
-            break
-        log("INFO", "上滑关掉后台卡片 %.2f" % fx)
-        drag_outer(fx, 0.55, fx, 0.08)
-        time.sleep(0.55)
-    time.sleep(0.6)
-    go_home()
-    save_shot("killed_background")
-    log("INFO", "已尝试杀掉游戏后台")
-    return True
+        first = _switcher_after_shortcut()
+        if first[0] != "yanyun" or not _prepare_directed_input():
+            log("WARN", "未确认燕云卡片，取消滑动")
+            return False
+        info = window_info()
+        if not info or not info.get("window_id") or first[1] not in (-90, 0, 90):
+            return False
+        width, height = info["outer"][2:]
+        if (width > height) != bool(first[1]) or max(width, height) < 1.55 * min(width, height):
+            log("WARN", "镜像方向正在变化，取消滑动")
+            return False
+        if first != _read_switcher() or should_stop() or window_info() != info:
+            return False
+        set_phase("swiping_card")
+        start, end = _close_card_points(first[1])
+        log("INFO", "已两次确认燕云卡片，向%s滑动" % {-90:"左", 90:"右", 0:"上"}[first[1]])
+        # 只从复核过的同一个窗口计算两端，不读取可能尚未刷新的上一个方向的坐标。
+        metrics = metrics_for_click(info)
+        if not silent_drag(*coordlib.outer_to_screen(*start, metrics),
+                           *coordlib.outer_to_screen(*end, metrics), expected_window=info):
+            return False
+        if not sleep_wait(.9):
+            return False
+        set_phase("verifying_closed")
+        after = _read_switcher()
+        if after[0] in ("yanyun", "other_position") or (
+                after[0] != "different_card" and phone_screen_kind(relaxed_home=True) != "home"):
+            log("WARN", "滑动后仍有游戏卡片或画面未稳定，未确认关闭")
+            return False
+        if not go_home({"attempts": 1}) or not send_hotkey("cmd-2") or not sleep_wait(.8):
+            return False
+        set_phase("verifying_closed")
+        verified = _switcher_after_shortcut()[0] == "different_card"
+    finally:
+        home = not should_stop() and go_home({"attempts": 1})
+    if home and verified:
+        log("INFO", "重新进入多任务已确认燕云卡片移除，已返回手机桌面")
+        return True
+    return False
 
 
 def ocr_flow(step):
@@ -6343,6 +6272,9 @@ def start_shot_run():
     _shot_seq = 0
     _last_saved_shot = None
     folder = os.path.join(SHOT_DIR, _shot_run)
+    if _scheduled_run.get():
+        log("INFO", "定时运行仅在路径异常时留存校验图")
+        return folder
     os.makedirs(folder, exist_ok=True)
     log("INFO", "本轮校验截图：logs/shots/%s" % _shot_run)
     return folder
@@ -6350,6 +6282,8 @@ def start_shot_run():
 
 def save_shot(tag, click=None):
     global _shot_seq, _last_saved_shot
+    if _scheduled_run.get() and (tag == "at_home" or tag.startswith("moyu_state_")):
+        return ""
     if capture_denied() and not screenshot_fresh(60):
         return ""
     if not os.path.isfile(SCREENSHOT) or os.path.getsize(SCREENSHOT) < 1000:
@@ -6566,15 +6500,34 @@ def run_steps(steps, config=None):
         kind = step.get("type") or ""
         log("INFO", "执行步骤：%s" % (step.get("name") or kind))
         if not run_step(step):
+            if should_stop():
+                return False
             if step.get("required", True):
                 record_error("步骤失败：%s" % (step.get("name") or kind))
                 return False
     return True
 
 
+def is_coordinate_replay(config):
+    """只适用于明确关闭通用前置和画面校验的纯坐标回放。"""
+    steps = config.get("steps") or []
+    return bool(steps) and not config.get("use_common", True) and all(
+        step.get("type") == "replay_recording" and not step.get("verify")
+        for step in steps
+    )
+
+
+def requires_capture(configs, options):
+    return (not configs or bool(options.get("reconnect"))
+            or any(not is_coordinate_replay(cfg) for cfg in configs))
+
+
 def run_task(config, options=None, manage_session=True):
     options = dict(options or {})
     if manage_session:
+        watching = config.get("keep_alive") and not config.get("watch_only", True)
+        if (watching or requires_capture([config], options)) and not ensure_screen_capture_access():
+            return False
         start_run_session()
     name = config.get("name") or config.get("id") or "未命名配置"
     log("INFO", "使用配置：%s" % name)
@@ -6590,7 +6543,9 @@ def run_task(config, options=None, manage_session=True):
         if ok:
             options["mirror_ready"] = True
             options["kill_mirror"] = False
-    if ok and resume_from_current:
+    if ok and is_coordinate_replay(config):
+        log("INFO", "从当前镜像画面回放手点，不截图")
+    elif ok and resume_from_current:
         log("INFO", "从当前页面识别进度并继续")
     elif ok and not options.get("home_ready"):
         home_ok = prepare_task_home()
@@ -6602,7 +6557,7 @@ def run_task(config, options=None, manage_session=True):
             options["home_ready"] = True
         else:
             ok = False
-    if ok and use_common:
+    if ok and use_common and not resume_from_current:
         search_name = (config.get("search") or "").strip()
         keywords = config.get("keywords") or []
         if search_name or keywords:
@@ -6640,17 +6595,34 @@ def run_task(config, options=None, manage_session=True):
 
 def run_queue(configs, options=None):
     options = options or {}
+    global run_problem
+    run_problem = None
+    token = foreground_clicks.set(options.get("foreground_clicks") is True)
+    scheduled = _scheduled_run.set(options.get("scheduled") is True)
+    previous = _focus_owner.set(None)
+    try:
+        return _run_queue(configs, options)
+    finally:
+        owner = _focus_owner.get()
+        _focus_owner.reset(previous)
+        _scheduled_run.reset(scheduled)
+        foreground_clicks.reset(token)
+        if owner:
+            run_cmd([sys.executable, FOCUS_HELPER, str(owner[0]), str(owner[1])], timeout=2)
+
+
+def _run_queue(configs, options):
+    items = list(configs or [])
     # Permission must be known before a run can kill/reopen the mirror or touch
     # the phone. This also makes CLI callers obey the same safe ordering as UI.
-    if not ensure_screen_capture_access(request=True):
-        log("WARN", "启动已取消：尚未获得屏幕录制权限，手机和 iPhone 镜像均未操作")
+    if requires_capture(items, options) and not ensure_screen_capture_access():
+        log("WARN", "启动已取消：暂时无法截屏，手机和 iPhone 镜像均未操作")
         return False
     start_run_session()
     global current_account
     current_account = ""
     opts = dict(options)
     ok = True
-    items = list(configs or [])
     first_config = items[0] if items else {}
     resume_from_current = bool(first_config.get("resume_from_current"))
     config_forces_restart = bool(first_config.get("restart_mirror_before_run")) and not resume_from_current
@@ -6675,7 +6647,7 @@ def run_queue(configs, options=None):
         log("INFO", "横屏策略：不杀镜像")
         opts["kill_mirror"] = False
         opts["mirror_ready"] = True
-    if ok and not resume_from_current:
+    if ok and not resume_from_current and not is_coordinate_replay(first_config):
         log("INFO", "统一起点：先触发主屏幕控制并确认手机桌面")
         home_ok = prepare_task_home()
         opts["home_ready"] = bool(home_ok)
@@ -6719,7 +6691,7 @@ def run_queue(configs, options=None):
             task_opts.pop("home_ready", None)
             task_opts.pop("mirror_ready", None)
         ok = run_task(cfg, task_opts, manage_session=False)
-        if not ok:
+        if not ok and not should_stop():
             record_error("队列在此停止", cfg.get("name") or "")
             break
     remove_pid()

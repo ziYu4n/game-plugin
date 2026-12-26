@@ -1,0 +1,4 @@
+# Installed locally under build/vision for the macOS Python 3.9 launcher.
+Pillow==11.3.0
+numpy==1.26.4
+opencv-python-headless==4.11.0.86

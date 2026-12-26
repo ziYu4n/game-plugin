@@ -14,6 +14,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import mirror_keeper as mk
+from recording import Recorder
 from storage import atomic_write_json
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -30,6 +31,8 @@ WATCH_BIN = os.path.join(ROOT, "scripts", "clickwatch")
 WATCH_CTRL = os.path.join(ROOT, "data", "clickwatch.lock")
 QUEUE_FILE = os.path.join(ROOT, "data", "queue.json")
 SCHEDULE_FILE = os.path.join(ROOT, "data", "schedule.json")
+INPUT_FILE = os.path.join(ROOT, "data", "input-preference.json")
+RESULT_FILE = os.path.join(ROOT, "data", "last-run.json")
 REPEAT_MOYU_ID = "yanyun_moyu"
 REPEAT_MOYU_SECONDS = 30 * 60
 
@@ -49,6 +52,20 @@ class App:
         self.repeat_lock = threading.Lock()
         self.queue_items = []
         self.logs = []
+        self.log_version = 0
+        self.last_result = ""
+        self.last_phase = ""
+        self.finished_at = 0
+        self.problem = None
+        self.started_at = 0.0
+        self.job_type = ""
+        self.run_front = False
+        self.prefer_front = False
+        try:
+            with open(INPUT_FILE, encoding="utf-8") as f:
+                self.prefer_front = json.load(f).get("allow_foreground") is True
+        except (OSError, ValueError, AttributeError):
+            pass
         self.worker = None
         self.overlay_proc = None
         self.overlay_locked = False
@@ -70,6 +87,53 @@ class App:
         mk.log_hook = self.enqueue_log
         self.load_queue()
         self.load_repeat_schedule()
+
+    def load_last_result(self):
+        """仅恢复上次的显示信息，不据此推断手机当前所处的页面。"""
+        try:
+            with open(RESULT_FILE, encoding="utf-8") as handle:
+                saved = json.load(handle)
+            if not isinstance(saved, dict) or not all(
+                    isinstance(saved.get(key), str) for key in ("last_result", "phase", "job_type")):
+                return
+            stamp = int(saved["finished_at"])
+            if not 0 < stamp <= time.time():
+                return
+            problem = saved.get("problem")
+            if problem is not None and (not isinstance(problem, dict) or not all(
+                    isinstance(problem.get(key), str) for key in ("title", "hint", "phase", "action"))):
+                return
+            self.finished_at = stamp
+            self.last_result = saved["last_result"]
+            self.last_phase = saved["phase"]
+            self.job_type = saved["job_type"]
+            self.problem = problem
+            when = time.strftime("%m-%d %H:%M:%S", time.localtime(stamp))
+            self.enqueue_log("[上次] %s %s" % (when, self.last_result))
+        except (OSError, KeyError, TypeError, ValueError, OverflowError):
+            pass
+
+    def save_last_result(self):
+        self.finished_at = int(time.time())
+        self.last_phase = mk.app_phase
+        try:
+            atomic_write_json(RESULT_FILE, {
+                "finished_at": self.finished_at, "phase": self.last_phase,
+                "last_result": self.last_result, "job_type": self.job_type, "problem": self.problem,
+            })
+        except OSError:
+            self.enqueue_log("本轮结果未能保存，下一轮仍按原计划运行。")
+
+    def set_input_preference(self, enabled):
+        with self.start_lock:
+            if self.ui_state() != "idle" or self.recording:
+                return False, "请在本轮结束后更改操作方式"
+            try:
+                atomic_write_json(INPUT_FILE, {"allow_foreground": enabled is True})
+            except OSError:
+                return False, "保存操作方式失败，请重试"
+            self.prefer_front = enabled is True
+            return True, ""
 
     def load_repeat_schedule(self):
         if not os.path.isfile(SCHEDULE_FILE):
@@ -141,7 +205,9 @@ class App:
                         self.enqueue_log("[定时] 觉障林启动失败：%s" % (err or "未知"))
                         with self.repeat_lock:
                             if self.repeat_moyu_enabled:
-                                self.repeat_moyu_next_at = time.time() + 30.0
+                                # 未授权时沿用正常调度间隔，避免每 30 秒重复报错。
+                                delay = REPEAT_MOYU_SECONDS if mk.screen_tcc_denied() or not mk.can_post_input() else 30.0
+                                self.repeat_moyu_next_at = time.time() + delay
                         self.save_repeat_schedule()
             time.sleep(1.0)
 
@@ -157,7 +223,8 @@ class App:
         self.save_repeat_schedule()
         ok, err = self._launch_jobs(
             [dict(cfg)],
-            {"kill_mirror": False, "watch_lost": False, "reconnect": False},
+            {"kill_mirror": False, "watch_lost": False, "reconnect": False,
+             "foreground_clicks": self.prefer_front, "scheduled": True},
             repeat_moyu=True,
             title="定时觉障林",
         )
@@ -199,8 +266,6 @@ class App:
                     break
             items.append(item)
         self.queue_items = items
-        if items:
-            self.enqueue_log("已恢复执行列表 %s 项" % len(items))
 
     def make_queue_item(self, sid):
         cfg = self.find_script(sid)
@@ -216,6 +281,7 @@ class App:
     def enqueue_log(self, line):
         with self.lock:
             self.logs.append(line)
+            self.log_version += 1
             if len(self.logs) > 300:
                 self.logs = self.logs[-300:]
 
@@ -238,14 +304,13 @@ class App:
         return None
 
     def snapshot(self):
-        if self.worker and not self.worker.is_alive():
-            self.worker = None
         with self.lock:
             queue_items = [
                 {"id": item.get("id"), "name": item.get("name") or item.get("id")}
                 for item in self.queue_items
             ]
             logs = list(self.logs)
+            version = self.log_version
         errors = mk.load_errors().get("items") or []
         return {
             "state": self.ui_state(),
@@ -253,6 +318,8 @@ class App:
             "groups": self.scripts(),
             "queue": queue_items,
             "logs": logs,
+            "log_version": version,
+            "last_result": self.last_result,
             "account": mk.current_account or "",
             "account_ts": int(os.path.getmtime(mk.ACCOUNT_IMG)) if os.path.isfile(mk.ACCOUNT_IMG) else 0,
             "shot_ts": int(os.path.getmtime(mk.LAST_SHOT)) if os.path.isfile(mk.LAST_SHOT) else 0,
@@ -310,36 +377,52 @@ class App:
             return False
 
     def ensure_clickwatch(self):
-        if self.watch_proc and self.watch_proc.poll() is None:
-            return True
-        if not ensure_clickwatch_bin():
-            self.enqueue_log("[录制] 点击监听编译失败")
+        def record(start, outer, stamp, end):
+            item, err = mk.append_hand_click(cg=start, outer=outer, pressed_at=stamp, end=end)
+            if item:
+                self.recording_count = item["i"]
+                self.enqueue_log("第 %s 步 · %s · 间隔 %.2f 秒" % (
+                    item["i"], "滑动" if end else "点击", item["wait"]))
+            else:
+                self.enqueue_log(err)
+
+        pid = mk.get_mirror_pid()
+        if not pid or not mk.has_window():
             return False
-        if not self.api_base:
-            return False
-        callback = self.api_base.rstrip("/") + "/api/calibrate/click"
         try:
-            self.watch_proc = subprocess.Popen(
-                [WATCH_BIN, WATCH_CTRL, callback],
-                cwd=ROOT,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            time.sleep(0.25)
+            self.watch_proc = Recorder(pid, record, lambda err: self.enqueue_log("录入中断 " + err))
             return True
-        except Exception as e:
-            self.enqueue_log("[录制] 启动点击监听失败：%s" % e)
+        except (OSError, AttributeError) as exc:
+            self.enqueue_log("无法录入 %s" % exc)
             return False
 
     def stop_clickwatch(self):
-        self.write_watch_ctrl(False)
-        proc = self.watch_proc
-        if proc and proc.poll() is None:
-            try:
-                proc.terminate()
-            except Exception:
-                pass
-        self.watch_proc = None
+        if self.watch_proc:
+            self.watch_proc.close()
+            self.watch_proc = None
+
+    def dashboard(self):
+        with self.lock:
+            logs = self.logs[-45:]
+        entries = []
+        for cfg in mk.list_configs():
+            if mk.recording_folder(cfg.get("id")):
+                entries.append({"id": cfg["id"], "name": cfg.get("name"), "desc": cfg.get("description")})
+        if os.path.isdir(mk.RECORD_DIR):
+            for rid in os.listdir(mk.RECORD_DIR):
+                folder = mk.recording_folder(rid)
+                if folder and os.path.isfile(os.path.join(folder, "draft.json")):
+                    draft = mk.load_config_file(os.path.join(folder, "draft.json"))
+                    if draft:
+                        entries.append({"id": rid, "name": draft.get("name"), "draft": True, "desc": "待保存"})
+        return {"state": self.ui_state(), "phase": self.last_phase or mk.app_phase, "last_result": self.last_result,
+                "finished_at": self.finished_at,
+                "problem": self.problem, "prefer_front": self.prefer_front,
+                "job_type": self.job_type, "run_front": self.run_front,
+                "elapsed": round(time.monotonic() - self.started_at, 1) if self.started_at else 0,
+                "recording": self.recording, "count": self.recording_count, "logs": logs,
+                "entries": sorted(entries, key=lambda e: e["id"], reverse=True),
+                "repeat": self.repeat_snapshot(), "hotkeys": mk.hotkeys_running()}
 
     def set_overlay_locked(self, locked):
         if self.recording and locked:
@@ -355,6 +438,8 @@ class App:
         return True, ""
 
     def record_calibrate(self, data):
+        if self.recording:
+            return False, "请先完成录入"
         # HID 复点若打在遮罩上会连环触发；先防抖
         now = time.time()
         if now < float(getattr(self, "_calib_busy_until", 0) or 0):
@@ -432,21 +517,6 @@ class App:
             "outer": outer or (m.outer.as_dict() if m else None),
             "cg_click": [round(screen_click[0], 1), round(screen_click[1], 1)] if screen_click else None,
         }
-        if self.recording:
-            step, err = mk.append_hand_click(fx=fx, fy=fy, cg=cg, outer=outer, verify=False)
-            if not step:
-                return False, err or "录制失败"
-            self.recording_count = int(step.get("i") or self.recording_count + 1)
-            self.enqueue_log(
-                "[录制] 第 %s 步 outer=%.4f,%.4f screen=%.1f,%.1f shot=%.0f,%.0f"
-                % (
-                    self.recording_count, fx, fy,
-                    screen_click[0] if screen_click else 0,
-                    screen_click[1] if screen_click else 0,
-                    step.get("shot_px") or 0, step.get("shot_py") or 0,
-                )
-            )
-            return True, ""
         line = "[校准] outer=%.4f,%.4f" % (fx, fy)
         if screen_click:
             line += " screen=%.1f,%.1f" % (screen_click[0], screen_click[1])
@@ -510,6 +580,10 @@ class App:
         return True, ""
 
     def start_recording(self):
+        with self.start_lock:
+            return self._start_recording()
+
+    def _start_recording(self):
         if self.ui_state() != "idle":
             return False, "正在运行，不能录制"
         if self.recording:
@@ -523,18 +597,21 @@ class App:
         self.recording = True
         self.recording_count = 0
         self.recording_name = rec.get("name") or ""
-        self.write_watch_ctrl(True)
         if not self.ensure_clickwatch():
             mk.cancel_hand_recording()
             self.recording = False
             self.write_watch_ctrl(False)
-            return False, "点击监听启动失败（需辅助功能权限）"
+            return False, "请先打开并连接 iPhone 镜像，再开始录入"
         self.enqueue_log("—— 开始手点录制：%s ——" % self.recording_name)
-        self.enqueue_log("[录制] 无遮罩：直接点 iPhone 镜像窗口，页面会正常变化，每点一步自动记坐标+截图")
-        self.enqueue_log("[录制] 若点了没反应到日志，请给「脚本合集/终端/Python」开辅助功能")
+        self.enqueue_log("[录制] 无遮罩：直接点 iPhone 镜像窗口，页面会正常变化，每点一步自动记坐标，不截图")
+        self.enqueue_log("只记录镜像内可见区域的点击和直线滑动")
         return True, ""
 
     def stop_recording(self):
+        with self.start_lock:
+            return self._stop_recording()
+
+    def _stop_recording(self):
         if not self.recording:
             return False, "当前没有在录制", None
         self.stop_clickwatch()
@@ -545,26 +622,40 @@ class App:
         if not draft:
             return False, err or "结束录制失败", None
         n = int(draft.get("steps") or 0)
-        self.enqueue_log("—— 录制结束：%s，共 %s 步 ——请在弹窗里选燕云/星穹铁道并保存（点「稍后」不会删）" % (draft.get("name"), n))
-        return True, "", {
-            "id": draft.get("id"),
-            "name": draft.get("name") or "",
-            "steps": n,
-        }
+        self.enqueue_log("已录入 %s 步，可以调整顺序和间隔" % n)
+        return True, "", mk.recording_detail(draft["id"])
 
     def save_recording(self, data):
-        rid = (data or {}).get("id") or ""
-        name = (data or {}).get("name")
-        group = (data or {}).get("group") or "yanyun"
-        result, err = mk.save_hand_recording(rid, name=name, group=group)
+        if self.recording or self.ui_state() != "idle":
+            return False, "请先结束当前任务", None
+        result, err = mk.save_hand_recording(data.get("id"), name=data.get("name"),
+                                             actions=data.get("actions"), speed=data.get("speed", 1))
         if not result:
             return False, err or "保存失败", None
-        rel = result.get("rel") or ""
-        gname = result.get("group_name") or group
-        cfg = result.get("cfg") or {}
-        self.enqueue_log("—— 已保存：%s · %s → %s ——" % (gname, cfg.get("name"), rel))
-        self.enqueue_log("[录制] 请到左侧「%s」里找到脚本，加入队列后点开始回放（不截图、不锁遮罩）" % gname)
-        return True, "", {"path": rel, "id": cfg.get("id"), "group": group}
+        cfg = result["cfg"]
+        self.enqueue_log("已保存 " + cfg["name"])
+        return True, "", {"id": cfg["id"], "group": cfg["group"], "path": result["rel"]}
+
+    def import_recording(self, data):
+        with self.start_lock:
+            if self.recording or self.ui_state() != "idle":
+                return None, "请先结束当前任务"
+            try:
+                steps = mk.normalize_actions(data.get("actions"))
+                speed = float(data.get("speed", 1))
+                if not 0.5 <= speed <= 3:
+                    raise ValueError("倍速无效")
+            except (KeyError, ValueError, TypeError, OverflowError) as exc:
+                return None, "录入文件格式有误 %s" % exc
+            rec, err = mk.start_hand_recording(str(data.get("name") or "导入的操作")[:60])
+            if not rec:
+                return None, err
+            rec["steps"] = steps
+            rec["speed"] = speed
+            draft, err = mk.finish_hand_recording()
+            if not draft:
+                return None, err
+            return mk.recording_detail(draft["id"]), ""
 
     def discard_recording(self, data):
         rid = (data or {}).get("id") or ""
@@ -574,6 +665,10 @@ class App:
         return ok, err or ""
 
     def cancel_recording(self):
+        with self.start_lock:
+            return self._cancel_recording()
+
+    def _cancel_recording(self):
         if not self.recording:
             return False, "当前没有在录制"
         self.stop_clickwatch()
@@ -725,7 +820,12 @@ class App:
         self.enqueue_log("已清空执行列表")
         return True, ""
 
-    def start(self, options):
+    def start(self, options, script_id=None):
+        if script_id is not None:
+            job = self.make_queue_item(script_id)
+            if not job:
+                return False, "找不到该脚本，请刷新列表"
+            return self._launch_jobs([job], options, title="单次运行")
         with self.lock:
             if not self.queue_items:
                 return False, "请先从左侧加入脚本"
@@ -745,12 +845,20 @@ class App:
                 return False, "请先结束或取消录制"
             if not jobs:
                 return False, "没有可运行的脚本"
-            if not mk.ensure_screen_capture_access(request=True):
-                return False, (
-                    "屏幕录制未授权。请在系统设置的“隐私与安全性 → 屏幕与系统音频录制”中"
-                    "打开当前启动程序（网页启动通常是“终端”）；若系统提示，请选择退出并重新打开，"
-                    "再点开始。"
-                )
+            if not mk.can_post_input():
+                return self.start_problem("input", "需要辅助功能权限", "请在系统设置的「隐私与安全性 → 辅助功能」中允许当前启动程序。")
+            if mk.requires_capture(jobs, options) and not mk.ensure_screen_capture_access():
+                return self.start_problem("capture", "暂时无法读取镜像", mk.screen_access_failure_hint())
+            options = dict(options)
+            options["foreground_clicks"] = self.prefer_front or options.get("foreground_clicks") is True
+            self.started_at = time.monotonic()
+            self.job_type = "replay" if all(mk.is_coordinate_replay(job) for job in jobs) else "yanyun"
+            self.run_front = options.get("foreground_clicks") is True
+            self.problem = None
+            self.last_result = ""
+            self.finished_at = 0
+            self.last_phase = ""
+            mk.app_phase = "idle"
             mk.run_mode = "running"
             self.worker = threading.Thread(
                 target=self.run_keeper,
@@ -760,30 +868,43 @@ class App:
             names = " → ".join(item.get("name") or item.get("id") for item in jobs)
             self.enqueue_log("—— 开始%s：%s ——" % (title, names))
             # 纯手点回放：不要锁遮罩（遮罩会挡视线，也容易误以为没点上）
-            only_hand = True
-            for job in jobs:
-                for step in job.get("steps") or []:
-                    if step.get("type") != "replay_recording":
-                        only_hand = False
-                        break
-                if not only_hand:
-                    break
-            if only_hand:
-                self.set_overlay_locked(False)
-                self.enqueue_log("[回放] 手点脚本：已关遮罩；会把镜像置前再点（焦点不切回）")
-            else:
-                # 自动点击时遮罩会挡住游戏；默认不锁，需要校准再手动「锁定游戏」
-                self.set_overlay_locked(False)
-                self.enqueue_log("[提示] 已关遮罩，避免自动点击点到白色层；遍历时会出现红色圆点从左到右/从上到下移动")
+            self.set_overlay_locked(False)
+            if all(mk.is_coordinate_replay(job) for job in jobs):
+                self.enqueue_log("[回放] 从当前页面回放，请确保镜像停在录制起点")
             self.worker.start()
             return True, ""
 
+    def start_problem(self, code, title, hint):
+        self.problem = dict(code=code, title=title, hint=hint, action="permissions", phase="checking_mirror")
+        self.last_result = title
+        self.started_at = 0
+        self.job_type = ""
+        mk.app_phase = "idle"
+        self.save_last_result()
+        return False, hint
+
     def run_keeper(self, jobs, options, repeat_moyu=False):
+        started = time.monotonic()
+        ok = False
         try:
-            mk.run_queue(jobs, options)
+            ok = mk.run_queue(jobs, options)
         except Exception as e:
             mk.log("ERROR", "任务异常退出: %s" % e)
         finally:
+            status = "已停止" if mk.should_stop() else ("已完成" if ok else "未完成")
+            if not ok and not mk.should_stop():
+                self.problem = mk.run_problem or dict(code="failed", title="本轮未完成",
+                    hint="请确认 iPhone 镜像已连接并显示起始画面，再试一次。", action="retry", phase=mk.app_phase)
+                suffix = {"path_returned": "，已回桌面", "path_unconfirmed": "，未确认回桌面"}.get(mk.app_phase, "")
+                status = self.problem["title"] + suffix
+            elif ok and all(mk.is_coordinate_replay(job) for job in jobs):
+                status = "已发送回放指令"
+            elif ok and self.job_type == "yanyun":
+                status = "已确认匹配，已关闭燕云后台" if mk.app_phase == "game_closed" else "已确认匹配并回桌面"
+            self.started_at = 0.0
+            self.last_result = "%s · %.1f 秒" % (status, time.monotonic() - started)
+            self.enqueue_log("本轮" + self.last_result)
+            self.save_last_result()
             mk.run_mode = "idle"
             if repeat_moyu:
                 with self.repeat_lock:
@@ -831,7 +952,10 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
-        self.wfile.write(raw)
+        try:
+            self.wfile.write(raw)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def _html(self):
         with open(UI_FILE, "rb") as f:
@@ -864,6 +988,9 @@ class Handler(BaseHTTPRequestHandler):
         path = (self.path or "/").split("?")[0]
         if path in ("/", "/index.html"):
             self._html()
+            return
+        if path == "/api/dashboard":
+            self._json(200, APP.dashboard())
             return
         if path == "/api/state":
             self._json(200, APP.snapshot())
@@ -915,6 +1042,13 @@ class Handler(BaseHTTPRequestHandler):
         self._json(404, {"ok": False, "error": "not found"})
 
     def do_POST(self):
+        # 仅接受本地界面或本机工具的请求，外部网页不能触发任务或申请权限。
+        origin = self.headers.get("Origin")
+        port = self.server.server_port
+        hosts = ("127.0.0.1:%s" % port, "localhost:%s" % port)
+        if self.headers.get("Host") not in hosts or (origin and origin not in ("http://" + host for host in hosts)):
+            self._json(403, {"ok": False, "error": "请从本机脚本页面操作"})
+            return
         try:
             data = self._body()
         except ValueError as e:
@@ -942,17 +1076,20 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/start":
             options = {
                 # 勾选=每轮强制重启镜像；登录脚本也可在配置中强制要求。
-                "kill_mirror": "always" if data.get("kill_mirror", True) else False,
-                "watch_lost": bool(data.get("watch_lost", True)),
+                "foreground_clicks": data.get("foreground_clicks") is True,
+                "kill_mirror": "always" if data.get("kill_mirror", False) else False,
+                "watch_lost": bool(data.get("watch_lost", False)),
                 "reconnect": bool(data.get("reconnect", False)),
             }
-            ok, err = APP.start(options)
+            ok, err = APP.start(options, script_id=data.get("script_id"))
         elif path == "/api/pause":
             ok, err = APP.pause()
         elif path == "/api/stop":
             ok, err = APP.stop()
         elif path == "/api/repeat/moyu":
             ok, err = APP.set_repeat_moyu(bool((data or {}).get("enabled")))
+        elif path == "/api/input/preference":
+            ok, err = APP.set_input_preference(data.get("foreground_clicks") is True)
         elif path == "/api/clear-errors":
             mk.clear_errors()
             ok, err = True, ""
@@ -1009,6 +1146,15 @@ class Handler(BaseHTTPRequestHandler):
                 return
         elif path == "/api/calibrate/click":
             ok, err = APP.record_calibrate(data)
+        elif path == "/api/record/get":
+            detail = mk.recording_detail(data.get("id"))
+            self._json(200 if detail else 404, {"ok": bool(detail), "record": detail,
+                                               "error": "" if detail else "未找到录入"})
+            return
+        elif path == "/api/record/import":
+            detail, err = APP.import_recording(data)
+            self._json(200 if detail else 400, {"ok": bool(detail), "record": detail, "error": err})
+            return
         elif path == "/api/record/start":
             ok, err = APP.start_recording()
         elif path == "/api/record/stop":
@@ -1038,7 +1184,11 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(400, {"ok": False, "error": err})
             return
         elif path == "/api/script/delete":
-            ok, err = mk.delete_script((data or {}).get("id"))
+            sid = data.get("id")
+            if not mk.recording_folder(sid) or APP.ui_state() != "idle" or APP.recording:
+                self._json(400, {"ok": False, "error": "仅能在空闲时删除自定义录入"})
+                return
+            ok, err = mk.delete_script(sid)
             if ok:
                 APP.enqueue_log("[脚本] 已删除手点脚本：%s" % ((data or {}).get("id") or ""))
                 # 若队列里有同名项一并去掉
@@ -1156,7 +1306,7 @@ class Handler(BaseHTTPRequestHandler):
             ok, err = APP.cancel_recording()
         elif path == "/api/perm-check":
             authorized = mk.ensure_screen_capture_access(
-                request=bool((data or {}).get("request", True))
+                request=(data or {}).get("request") is True
             )
             self._json(200, {
                 "ok": True,
@@ -1165,7 +1315,7 @@ class Handler(BaseHTTPRequestHandler):
                     "hint": (
                         "屏幕录制权限正常，可以开始任务"
                         if authorized else
-                        "请在系统设置中打开“终端”的屏幕与系统音频录制权限"
+                        mk.screen_access_failure_hint()
                     ),
                 },
             })
@@ -1195,7 +1345,13 @@ class Handler(BaseHTTPRequestHandler):
 
 def pick_port():
     sock = socket.socket()
-    sock.bind(("127.0.0.1", 0))
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    # 维护重启可复用当前网页的地址，其他启动继续分配空闲端口。
+    try:
+        requested = int(os.getenv("GAME_PLUGIN_PORT", "0"))
+        sock.bind(("127.0.0.1", requested if 1024 <= requested <= 65535 else 0))
+    except (OSError, ValueError):
+        sock.bind(("127.0.0.1", 0))
     port = sock.getsockname()[1]
     sock.close()
     return port
@@ -1273,7 +1429,10 @@ def stop_overlay():
             pass
     APP.overlay_proc = None
     APP.overlay_locked = False
-    APP.stop_clickwatch()
+    if APP.recording:
+        APP.stop_recording()
+    else:
+        APP.stop_clickwatch()
 
 
 def run_gui():
@@ -1282,30 +1441,29 @@ def run_gui():
     APP.api_base = "http://127.0.0.1:%s" % port
     APP.write_overlay_ctrl(False)
     APP.write_watch_ctrl(False)
+    APP.load_last_result()
     APP.start_repeat_scheduler()
     atexit.register(stop_overlay)
     atexit.register(mk.stop_f12_guardian)
     atexit.register(mk.restore_mouse)
     atexit.register(mk.stop_dotmark)
-    ensure_overlay_bin()
-    ensure_clickwatch_bin()
 
     def f12_start_from_idle():
-        # 空闲按 F12 = 点「开始」（沿用界面勾选的默认：不杀镜像、看守）
+        # 只有用户主动保存了置前偏好，快捷键才可以切换窗口。
         if APP.ui_state() != "idle":
             return
         ok, err = APP.start({
+            "foreground_clicks": APP.prefer_front,
             "kill_mirror": False,
-            "watch_lost": True,
+            "watch_lost": False,
             "reconnect": False,
-        })
+        }, script_id=REPEAT_MOYU_ID)
         if not ok:
             mk.log("WARN", "F12 开始失败：%s" % (err or "未知"))
 
     mk.start_f12_guardian(start_cb=f12_start_from_idle)
     mk.run_mode = "idle"
-    APP.enqueue_log("全局快捷键：F12=砸开终止（立刻恢复鼠标）；F8=手动点完继续；空闲再按 F12=开始")
-    APP.enqueue_log("[截屏] 开始任务前会先检查屏幕录制权限；未授权时不会操作手机或重启镜像")
+    APP.enqueue_log("就绪 · 录入和回放不截屏。觉障林只在运行时识别镜像画面。")
     httpd = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()

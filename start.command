@@ -15,7 +15,6 @@ PID_FILE="$ROOT/logs/gui.pid"
 URL_FILE="$ROOT/logs/gui.url"
 WEB_LOG="$ROOT/logs/web-launch.log"
 WEB_ERR="$ROOT/logs/web-launch-error.log"
-LAUNCH_LABEL="local.game-plugin.web"
 
 mkdir -p "$ROOT/logs"
 
@@ -43,10 +42,19 @@ fi
 
 rm -f "$PID_FILE" "$URL_FILE"
 cd "$ROOT"
-/bin/launchctl remove "$LAUNCH_LABEL" >/dev/null 2>&1 || true
-if ! /bin/launchctl submit -l "$LAUNCH_LABEL" \
-  -o "$WEB_LOG" -e "$WEB_ERR" -- \
-  /usr/bin/python3 "$ROOT/gui.py" --serve; then
+# 由用户当前的启动程序直接拉起后台，保留与命令行相同的权限主体。
+# 独立会话 + 重定向标准流，关闭启动窗口后服务仍能运行。
+if ! /usr/bin/python3 - "$WEB_LOG" "$WEB_ERR" "$ROOT/gui.py" --serve <<'PYTHON'
+import subprocess
+import sys
+
+with open(sys.argv[1], "ab") as out, open(sys.argv[2], "ab") as err:
+    subprocess.Popen(
+        [sys.executable, *sys.argv[3:]], stdin=subprocess.DEVNULL,
+        stdout=out, stderr=err, start_new_session=True,
+    )
+PYTHON
+then
   echo "网页后台服务提交失败，请查看：$WEB_ERR"
   read -r -p "按回车关闭窗口"
   exit 1

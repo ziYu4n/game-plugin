@@ -65,13 +65,13 @@ class YanyunRecognitionTests(unittest.TestCase):
         self.assertEqual(source, "ocr")
         icon.assert_not_called()
 
-    def test_backwards_observations_request_resync(self):
+    def test_backwards_observations_are_invalid(self):
         for before, after in (
             ("juezhanglin", "hud"), ("match_ready", "home"),
             ("hud", "announcement"), ("matching", "online_confirm"),
         ):
             with self.subTest(before=before, after=after):
-                self.assertEqual(mk.moyu_transition_status(before, after), "resync")
+                self.assertEqual(mk.moyu_transition_status(before, after), "invalid")
         self.assertEqual(mk.moyu_transition_status("hud", "unknown"), "pending")
         self.assertEqual(mk.moyu_transition_status("hud", "hud"), "same")
         self.assertEqual(mk.moyu_transition_status("hud", "tongyou"), "forward")
@@ -111,10 +111,10 @@ class YanyunFlowResumeTests(unittest.TestCase):
         returns = {
             "log": None, "save_shot": None, "set_phase": None,
             "record_error": None, "ensure_mirror_ready": True,
-            "wait_mirror_ready": True, "unlock_if_needed": True,
+            "vision_ready": True, "ensure_mirror_large": True, "wait_mirror_ready": True, "unlock_if_needed": True,
             "wait_if_paused": True, "should_stop": False,
             "screen_tcc_denied": False, "capture_denied": False,
-            "has_window": True, "capture_window": True,
+            "has_window": True, "capture_window": True, "ocr_roi_items": [],
             "is_landscape": False, "is_portrait_window": True,
             "point_in_window": (300, 400), "resolve_moyu_tap": None,
             "back_button_pos": (0.9, 0.1), "find_continue_target": (0.5, 0.7, "ocr"),
@@ -126,7 +126,7 @@ class YanyunFlowResumeTests(unittest.TestCase):
             "try_unlock": True, "restart_mirror": True,
             "open_mirror": True, "kill_game_background": True,
             "read_account": True, "username_near": (None, None),
-            "send_hotkey": True, "set_current_account": None,
+            "send_hotkey": True, "send_text": True, "set_current_account": None,
             "find_back_button": None, "tap_point": True,
         }
         for name, result in returns.items():
@@ -137,6 +137,9 @@ class YanyunFlowResumeTests(unittest.TestCase):
             mock.patch.object(mk, "sleep_wait", side_effect=self.clock.sleep_wait)
         )
         self.stack.enter_context(mock.patch.object(mk, "ALLOW_SCREEN_CAPTURE", True))
+        self.stack.enter_context(mock.patch.object(
+            mk, "_yanyun_frame_target", side_effect=lambda state, *_: (state, None),
+        ))
 
     def run_flow(self, states, **options):
         frames = iter(states)
@@ -169,7 +172,8 @@ class YanyunFlowResumeTests(unittest.TestCase):
             self.clock.sleep(0.1)
             return samples[last[0]]
 
-        with mock.patch.object(mk, "ocr_items", side_effect=read_frame):
+        with mock.patch.object(mk, "ocr_items", side_effect=read_frame) as reader:
+            self.reader = reader
             return mk.run_moyu_flow({
                 "timeout": 20, "interval": 0.2,
                 "stage_confirmations": 2, "matching_confirmations": 2,
@@ -181,7 +185,7 @@ class YanyunFlowResumeTests(unittest.TestCase):
             "silent_click_screen", "game_click_screen", "tap_text",
             "open_search", "type_search_and_open", "_wake_moyu_screen", "go_home",
             "try_unlock", "restart_mirror", "kill_game_background",
-            "send_hotkey", "tap_point",
+            "send_hotkey", "send_text", "tap_point",
         ):
             with self.subTest(action=name):
                 self.calls[name].assert_not_called()
@@ -199,20 +203,129 @@ class YanyunFlowResumeTests(unittest.TestCase):
         self.assertTrue(self.run_flow(["hud", "unknown", "hud", "hud"], goal="playing"))
         self.assert_no_phone_actions()
 
-    def test_default_goal_kills_only_after_matching_is_confirmed(self):
+    def test_default_goal_returns_home_only_after_matching_is_confirmed(self):
         self.assertTrue(self.run_flow(["matching", "unknown", "matching", "matching"]))
-        self.calls["kill_game_background"].assert_called_once()
+        self.calls["kill_game_background"].assert_not_called()
+        self.calls["go_home"].assert_called_once()
         self.calls["tap_text"].assert_not_called()
         self.calls["game_click_screen"].assert_not_called()
 
-    def test_progress_regression_after_click_resumes_from_visible_page(self):
-        self.assertTrue(self.run_flow([
-            "match_ready", "match_ready", "hud", "hud", "matching", "matching",
+        self.assertEqual(self.calls["capture_window"].call_args_list, [mock.call(force=True)] * 4)
+        self.assertEqual(self.reader.call_args_list, [mock.call(accurate=False, recapture=False)] * 4)
+
+    def test_failed_home_confirmation_does_not_report_success(self):
+        self.calls["go_home"].return_value = False
+        self.assertFalse(self.run_flow(["matching"], matching_confirmations=3))
+        self.assertEqual(self.reader.call_count, 3)
+        self.calls["go_home"].assert_called_once()
+        self.calls["kill_game_background"].assert_not_called()
+
+    def test_configured_cleanup_only_runs_after_consecutive_matching_frames(self):
+        self.assertTrue(self.run_flow(
+            ["matching", "unknown", "matching", "matching"], close_after_match=True))
+        self.assertEqual(self.reader.call_count, 4)
+        self.calls["kill_game_background"].assert_called_once()
+        self.calls["go_home"].assert_not_called()
+        self.calls["silent_click_screen"].assert_not_called()
+        self.calls["set_phase"].assert_called_with("game_closed")
+
+    def test_unconfirmed_cleanup_does_not_start_another_match(self):
+        self.calls["kill_game_background"].return_value = False
+        self.assertFalse(self.run_flow(["matching"], close_after_match=True))
+        self.calls["kill_game_background"].assert_called_once()
+        self.calls["silent_click_screen"].assert_not_called()
+        self.assertEqual(mk.run_problem["action"], "check")
+        self.assertEqual(mk.run_problem["code"], "close")
+
+    def test_capture_failure_cannot_confirm_from_a_cached_frame(self):
+        self.calls["capture_window"].side_effect = [True, False]
+        self.assertFalse(self.run_flow(["matching"]))
+        self.assertEqual(self.reader.call_count, 1)
+        self.assert_no_phone_actions()
+
+    def test_landscape_template_sequence_uses_each_confirmed_action_once(self):
+        self.calls["is_landscape"].return_value = True
+        pages = [
+            ("announcement", (0.94, 0.1)), ("continue_game", (0.78, 0.5)),
+            ("hud", (0.9, 0.1)), ("tongyou", (0.85, 0.65)), ("zhige", (0.5, 0.8)),
+            ("juezhanglin", (0.25, 0.5)), ("match_ready", (0.85, 0.9)),
+            ("matching", (0.85, 0.9)),
+        ]
+        frames = [page for page in pages for _ in range(2)]
+        with mock.patch.object(mk, "_yanyun_frame_target", side_effect=frames):
+            self.assertTrue(self.run_flow(["unknown"]))
+        self.assertEqual(self.calls["capture_window"].call_count, len(frames))
+        tags = [c.kwargs["tag"] for c in self.calls["silent_click_screen"].call_args_list]
+        self.assertEqual(tags, [
+            "(close announcement)", "(continue game)", "(char menu)", "(tongyou)",
+            "(zhige)", "(juezhanglin)", "(start_match)",
+        ])
+        self.calls["go_home"].assert_called_once()
+        self.calls["kill_game_background"].assert_not_called()
+        self.calls["_wake_moyu_screen"].assert_not_called()
+
+    def test_loading_id_and_moving_button_do_not_count_as_ready_frames(self):
+        frames = [
+            ("hud", None), ("hud", None), ("hud", (.48, .08)), ("hud", (.86, .09)),
+            ("hud", (.868, .091)), ("wrong_app", None), ("wrong_app", None),
+        ]
+        clicked_at = []
+        def mark(*args, **kwargs):
+            clicked_at.append(self.reader.call_count)
+            return True
+        self.calls["silent_click_screen"].side_effect = mark
+        with mock.patch.object(mk, "_yanyun_frame_target", side_effect=frames):
+            self.assertFalse(self.run_flow(["unknown"]))
+        self.assertEqual(clicked_at, [5])
+        self.calls["go_home"].assert_called_once()
+
+    def test_identical_target_during_rotation_still_needs_two_stable_frames(self):
+        self.calls["is_landscape"].side_effect = [False, True, True]
+        with mock.patch.object(mk, "_yanyun_frame_target", return_value=("hud", (.83, .09))):
+            self.assertTrue(self.run_flow(["unknown"], goal="playing"))
+        self.assertEqual(self.reader.call_count, 3)
+        self.assert_no_phone_actions()
+
+    def test_announcement_needs_a_visible_back_button(self):
+        self.calls["is_landscape"].return_value = True
+        with mock.patch.object(mk, "_yanyun_frame_target", side_effect=lambda state, *_: (state, None)):
+            self.assertFalse(self.run_flow(["announcement"] * 2 + ["hud"] * 2, goal="playing"))
+        self.calls["silent_click_screen"].assert_not_called()
+        self.calls["go_home"].assert_called_once()
+
+    def test_unknown_landscape_returns_without_blind_taps(self):
+        self.calls["is_landscape"].return_value = True
+        with mock.patch.object(mk, "_yanyun_frame_target", return_value=("unknown", None)):
+            self.assertFalse(self.run_flow(["unknown"], max_wakes=1))
+        self.calls["_wake_moyu_screen"].assert_not_called()
+        self.calls["go_home"].assert_called_once()
+        self.calls["restart_mirror"].assert_not_called()
+
+    def test_no_wake_on_transient_landscape_or_with_zero_budget(self):
+        self.calls["is_landscape"].return_value = True
+        with mock.patch.object(mk, "_yanyun_frame_target", side_effect=lambda state, *_: (state, None)):
+            self.assertTrue(self.run_flow(["unknown", "hud", "hud"], goal="playing"))
+        self.assert_no_phone_actions()
+
+    def test_stopping_during_last_match_check_cancels_home(self):
+        self.calls["is_landscape"].return_value = True
+        def stop_on_second_frame(*args):
+            if self.reader.call_count == 2:
+                self.calls["should_stop"].return_value = True
+            return "matching", (0.85, 0.9)
+        with mock.patch.object(mk, "_yanyun_frame_target", side_effect=stop_on_second_frame):
+            self.assertFalse(self.run_flow(["matching"]))
+        self.assert_no_phone_actions()
+
+    def test_unexpected_page_returns_instead_of_clicking_another_menu(self):
+        self.assertFalse(self.run_flow([
+            "match_ready", "match_ready", "home", "home", "matching", "matching",
         ]))
         self.calls["silent_click_screen"].assert_called_once()
         self.assertEqual(self.calls["silent_click_screen"].call_args.kwargs["tag"], "(start_match)")
         self.calls["game_click_screen"].assert_not_called()
-        self.calls["kill_game_background"].assert_called_once()
+        self.calls["kill_game_background"].assert_not_called()
+        self.calls["go_home"].assert_called_once()
 
     def test_stale_home_phase_does_not_override_current_game_page(self):
         with mock.patch.object(mk, "app_phase", "home"):
@@ -229,28 +342,24 @@ class YanyunFlowResumeTests(unittest.TestCase):
                 self.calls["unlock_if_needed"].assert_not_called()
                 self.assert_no_phone_actions()
 
-    def test_matching_goal_resumes_each_menu_without_reopening_earlier_pages(self):
-        for state, tag in (
-            ("tongyou", "(tongyou)"), ("zhige", "(zhige)"),
-            ("juezhanglin", "(juezhanglin)"), ("match_ready", "(start_match)"),
-        ):
-            with self.subTest(state=state):
-                for call in self.calls.values():
-                    call.reset_mock()
-                self.assertTrue(self.run_flow([state, state, "matching", "matching"]))
-                self.calls["silent_click_screen"].assert_called_once()
-                self.assertEqual(self.calls["silent_click_screen"].call_args.kwargs["tag"], tag)
-                self.calls["game_click_screen"].assert_not_called()
-                self.calls["open_search"].assert_not_called()
-                self.calls["kill_game_background"].assert_called_once()
+    def test_correct_path_requires_each_menu_and_matching_confirmation(self):
+        pages = ["tongyou", "zhige", "juezhanglin", "match_ready", "matching"]
+        self.assertTrue(self.run_flow([page for page in pages for _ in range(2)]))
+        self.assertEqual([c.kwargs["tag"] for c in self.calls["silent_click_screen"].call_args_list],
+                         ["(tongyou)", "(zhige)", "(juezhanglin)", "(start_match)"])
+        self.calls["go_home"].assert_called_once()
+
+    def test_wrong_next_menu_stops_without_a_second_click(self):
+        self.assertFalse(self.run_flow(["tongyou"] * 2 + ["match_ready"] * 2))
+        self.calls["silent_click_screen"].assert_called_once()
+        self.calls["go_home"].assert_called_once_with({"attempts": 1})
+        self.calls["restart_mirror"].assert_not_called()
 
     def test_each_known_entry_page_executes_its_own_next_action(self):
         cases = (
             ("home", "open_search"), ("search", "send_hotkey"),
-            ("lock", "unlock_if_needed"), ("splash", "_wake_moyu_screen"),
-            ("announcement", "silent_click_screen"),
+            ("splash", "_wake_moyu_screen"),
             ("continue_game", "silent_click_screen"),
-            ("online_confirm", "silent_click_screen"),
             ("enter_game", "silent_click_screen"), ("start_game", "silent_click_screen"),
         )
         for state, action in cases:
@@ -263,19 +372,119 @@ class YanyunFlowResumeTests(unittest.TestCase):
                 if state != "home":
                     self.calls["open_search"].assert_not_called()
 
-    def test_connection_failure_reconnects_then_resumes_current_game_page(self):
-        self.assertTrue(self.run_flow(
-            ["connection_failed", "connection_failed", "hud", "hud"], goal="playing",
-        ))
-        self.calls["restart_mirror"].assert_called_once()
-        self.calls["go_home"].assert_not_called()
+    def test_connection_failure_and_lock_stop_without_touching_phone(self):
+        for page in ("lock", "connection_failed"):
+            self.assertFalse(self.run_flow([page, page]))
+            self.assert_no_phone_actions()
+
+    def test_home_only_opens_search_and_never_types_into_another_app(self):
+        self.assertFalse(self.run_flow(["home", "home", "wrong_app", "wrong_app"]))
+        self.calls["open_search"].assert_called_once()
+        self.calls["send_text"].assert_not_called()
+        self.calls["send_hotkey"].assert_not_called()
+        self.calls["go_home"].assert_called_once()
+
+    def test_cold_start_retries_zoom_once_on_a_recognised_page_then_rechecks(self):
+        self.calls["ensure_mirror_large"].side_effect = [False, True]
+        self.assertTrue(self.run_flow(["home"] * 4 + ["hud"] * 2, goal="playing"))
+        self.assertEqual(self.reader.call_count, 6)
+        self.assertEqual(self.calls["ensure_mirror_large"].call_count, 2)
+        self.calls["open_search"].assert_called_once()
+        self.calls["send_text"].assert_not_called()
+
+    def test_controls_without_role_menu_return_without_waiting_for_full_load_timer(self):
+        frames = [("continue_game", (.75, .53))] * 2 + [("missing_menu", None)] * 3
+        with mock.patch.object(mk, "_yanyun_frame_target", side_effect=frames):
+            self.assertFalse(self.run_flow(["unknown"], launch_wait=45, close_after_match=True))
+        self.assertEqual(mk.run_problem["code"], "missing_menu")
+        self.assertEqual(mk.run_problem["action"], "check")
+        self.assertLess(self.clock.now, 1005)
+        self.calls["silent_click_screen"].assert_called_once()
+        self.calls["kill_game_background"].assert_not_called()
+        self.calls["go_home"].assert_called_once_with({"attempts": 1})
+
+    def test_brief_controls_before_role_menu_do_not_interrupt_loading(self):
+        frames = ([("missing_menu", None)] * 2 + [("hud", (.84, .10))] * 2
+                  + [("tongyou", (.8, .7))] * 2 + [("wrong_app", None)] * 2)
+        with mock.patch.object(mk, "_yanyun_frame_target", side_effect=frames):
+            self.assertFalse(self.run_flow(["unknown"], close_after_match=True))
+        self.assertEqual([c.kwargs["tag"] for c in self.calls["silent_click_screen"].call_args_list],
+                         ["(char menu)", "(tongyou)"])
+        self.assertEqual(mk.run_problem["code"], "wrong_app")
+
+    def test_search_result_must_be_confirmed_before_return(self):
+        with mock.patch.object(mk, "_yanyun_frame_target", side_effect=[
+            ("home", None), ("home", None), ("search", None), ("search", None),
+            ("search_result", (.17, .20)), ("unknown", None),
+            ("search_result", (.17, .20)), ("search_result", (.17, .20)),
+            ("hud", (.89, .1)), ("hud", (.89, .1)),
+        ]):
+            self.assertTrue(self.run_flow(["unknown"], goal="playing"))
+        self.calls["send_text"].assert_called_once_with("燕云十六声")
+        self.assertEqual(self.calls["send_hotkey"].call_args_list, [
+            mock.call("cmd-a", focus=True), mock.call("return", focus=True)])
+        self.calls["silent_click_screen"].assert_not_called()
+
+    def test_empty_search_never_presses_return_and_explains_failure(self):
+        self.assertFalse(self.run_flow(["search"]))
+        self.calls["send_text"].assert_called_once()
+        self.calls["send_hotkey"].assert_called_once_with("cmd-a", focus=True)
+        self.calls["silent_click_screen"].assert_not_called()
+        self.assertEqual(mk.run_problem["action"], "focus")
+        self.assertEqual(mk.run_problem["code"], "search_input")
+        self.assertLess(self.clock.now, 1010)
+
+    def test_ignored_input_can_use_only_the_recognised_suggestion_once(self):
+        with mock.patch.object(mk, "_yanyun_frame_target", return_value=("search", (.39, .2))):
+            self.assertFalse(self.run_flow(["unknown"]))
+        self.calls["send_hotkey"].assert_called_once_with("cmd-a", focus=True)
+        self.calls["silent_click_screen"].assert_called_once()
+        self.calls["go_home"].assert_called_once()
+
+    def test_unknown_confirmation_must_never_be_accepted(self):
+        for event in ("confirmation", "online_confirm"):
+            with self.subTest(event=event), mock.patch.object(
+                mk, "_yanyun_frame_target", return_value=(event, None)):
+                self.assertFalse(self.run_flow(["unknown"]))
+                self.assertEqual(mk.run_problem["code"], "confirmation")
+                self.calls["silent_click_screen"].assert_not_called()
+                self.calls["send_hotkey"].assert_not_called()
+                self.calls["send_text"].assert_not_called()
+
+    def test_exact_login_needs_both_approval_and_a_verified_button(self):
+        for enabled, point in ((False, (.82, .69)), (True, None)):
+            with self.subTest(enabled=enabled), mock.patch.object(
+                    mk, "_yanyun_frame_target", return_value=("online_confirm", point)):
+                self.assertFalse(self.run_flow(["unknown"], confirm_online_login=enabled))
+                self.calls["silent_click_screen"].assert_not_called()
+                self.assertEqual(mk.run_problem["code"], "confirmation")
+
+    def test_authorized_login_confirmed_once_even_if_dialog_persists(self):
+        dialog = ("online_confirm", (.82, .69))
+        with mock.patch.object(mk, "_yanyun_frame_target", side_effect=[
+            dialog, ("unknown", None), dialog, dialog, dialog, dialog, ("hud", None), ("hud", None)
+        ]):
+            self.assertTrue(self.run_flow(["unknown"], goal="playing", confirm_online_login=True))
+        self.calls["silent_click_screen"].assert_called_once()
+        self.assertEqual(self.calls["silent_click_screen"].call_args.kwargs["tag"], "(确认继续登录)")
         self.calls["kill_game_background"].assert_not_called()
 
-    def test_wrong_app_recovers_through_home_before_resuming(self):
-        self.assertTrue(self.run_flow(["wrong_app", "wrong_app", "hud", "hud"], goal="playing"))
+    def test_stuck_authorized_login_stops_without_clicking_again(self):
+        with mock.patch.object(mk, "_yanyun_frame_target", return_value=("online_confirm", (.82, .69))):
+            self.assertFalse(self.run_flow(["unknown"], confirm_online_login=True))
+        self.calls["silent_click_screen"].assert_called_once()
+        self.assertEqual(mk.run_problem["code"], "login_pending")
         self.calls["go_home"].assert_called_once()
-        self.calls["restart_mirror"].assert_not_called()
+
+    def test_old_match_wait_cannot_force_a_swipe_on_timeout(self):
+        with mock.patch.object(mk, "ocr_items", return_value=words("匹配", "排队")):
+            self.assertFalse(mk.wait_match_and_kill({"timeout": 1, "interval": .1}))
         self.calls["kill_game_background"].assert_not_called()
+
+    def test_wrong_app_returns_once_and_stops(self):
+        self.assertFalse(self.run_flow(["wrong_app", "wrong_app", "hud", "hud"]))
+        self.calls["go_home"].assert_called_once_with({"attempts": 1})
+        self.calls["restart_mirror"].assert_not_called()
 
     def test_blank_transient_after_click_waits_for_recognizable_page(self):
         self.assertTrue(self.run_flow([
@@ -287,8 +496,9 @@ class YanyunFlowResumeTests(unittest.TestCase):
         self.calls["_wake_moyu_screen"].assert_not_called()
 
     def test_unknown_page_stops_when_recovery_budget_is_zero(self):
-        self.assertFalse(self.run_flow(["unknown"], max_recoveries=0))
-        self.assert_no_phone_actions()
+        self.assertFalse(self.run_flow(["unknown"]))
+        self.calls["go_home"].assert_called_once()
+        self.calls["silent_click_screen"].assert_not_called()
 
     def test_wrong_app_recovery_is_bounded(self):
         self.assertFalse(self.run_flow(["wrong_app"], max_recoveries=1))
@@ -297,10 +507,10 @@ class YanyunFlowResumeTests(unittest.TestCase):
         self.calls["kill_game_background"].assert_not_called()
 
     def test_unchanged_button_does_not_repeat_without_limit(self):
-        self.assertFalse(self.run_flow(["match_ready"], max_same_actions=1, max_recoveries=0))
+        self.assertFalse(self.run_flow(["match_ready"]))
         self.calls["silent_click_screen"].assert_called_once()
         self.calls["kill_game_background"].assert_not_called()
-        self.calls["go_home"].assert_not_called()
+        self.calls["go_home"].assert_called_once()
 
     def test_capture_permission_loss_stops_before_any_recovery_action(self):
         self.calls["capture_denied"].return_value = True
@@ -371,6 +581,20 @@ class YanyunTaskEntryTests(unittest.TestCase):
         self.calls["restart_mirror"].assert_called_once()
         self.calls["prepare_task_home"].assert_called_once()
         self.calls["open_game_once"].assert_called_once()
+
+    def test_replay_skips_capture_preflight_and_home(self):
+        cfg = {"use_common": False, "steps": [{"type": "replay_recording", "verify": False}]}
+        self.assertTrue(mk.run_queue([cfg]))
+        for key in ("ensure_screen_capture_access", "prepare_task_home", "restart_mirror"):
+            self.calls[key].assert_not_called()
+        self.calls["run_steps"].assert_called_once()
+
+    def test_cli_permission_failure_has_no_phone_side_effects(self):
+        self.calls["ensure_screen_capture_access"].return_value = False
+        self.assertFalse(mk.run_task(self.config(), {"kill_mirror": "always"}))
+        self.calls["start_run_session"].assert_not_called()
+        self.calls["restart_mirror"].assert_not_called()
+        self.calls["run_steps"].assert_not_called()
 
     def test_queue_permission_failure_has_no_phone_side_effects(self):
         self.calls["ensure_screen_capture_access"].return_value = False

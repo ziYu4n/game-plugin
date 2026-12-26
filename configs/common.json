@@ -1,7 +1,7 @@
 {
   "id": "common",
   "name": "通用前置",
-  "description": "所有脚本开始前都会走：打开 iPhone 镜像、解锁、回主屏幕、进入搜索页。单个配置文件只写搜什么、打开后做什么。",
+  "description": "通用前置步骤供启用 use_common 的脚本使用。觉障林从当前画面继续，自定义回放从录入起点执行。",
   "match": {
     "back_min_score": 0.85,
     "allow_fallback": true,
@@ -14,7 +14,7 @@
     "respect_user_input": true,
     "min_idle": 0.8,
     "idle_wait": 6.0,
-    "note": "soft/pid=只注入镜像进程（不会点到脚本合集）；遍历用独立HID；hid=瞬移光标；assist=人手+F8"
+    "note": "只向镜像发送操作。网页保存的空闲置前偏好也适用于 F12 和定时任务。"
   },
   "steps": [
     { "type": "ensure_mirror" },

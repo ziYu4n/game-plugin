@@ -6,16 +6,16 @@ import mirror_keeper as mk
 
 
 class TemplateConfigurationTests(unittest.TestCase):
-    def test_moyu_transition_resynchronizes_recognized_prior_pages(self):
+    def test_moyu_transition_only_allows_the_next_page(self):
         self.assertEqual(mk.moyu_transition_status("hud", "hud"), "same")
         self.assertEqual(mk.moyu_transition_status("hud", "unknown"), "pending")
         self.assertEqual(mk.moyu_transition_status("hud", "tongyou"), "forward")
-        self.assertEqual(mk.moyu_transition_status("zhige", "matching"), "forward")
-        self.assertEqual(mk.moyu_transition_status("juezhanglin", "hud"), "resync")
-        self.assertEqual(mk.moyu_transition_status("match_ready", "home"), "resync")
+        self.assertEqual(mk.moyu_transition_status("zhige", "matching"), "invalid")
+        self.assertEqual(mk.moyu_transition_status("juezhanglin", "hud"), "invalid")
+        self.assertEqual(mk.moyu_transition_status("match_ready", "home"), "invalid")
 
     def test_queue_checks_screen_permission_before_restarting_mirror(self):
-        with mock.patch.object(mk, "ensure_screen_capture_access", return_value=False), \
+        with mock.patch.object(mk, "log"), mock.patch.object(mk, "ensure_screen_capture_access", return_value=False), \
              mock.patch.object(mk, "restart_mirror") as restart:
             ok = mk.run_queue([], {"kill_mirror": "always"})
 
@@ -87,24 +87,9 @@ class TemplateConfigurationTests(unittest.TestCase):
 
         self.assertEqual(mk.classify_phone_screen(items, land=False, relaxed_home=True), "app")
 
-    def test_login_config_resumes_current_page_until_playing(self):
-        config = mk.load_config_file(os.path.join(mk.ROOT, "configs", "yanyun_login.json"))
-
-        self.assertTrue(config["resume_from_current"])
-        self.assertFalse(config["use_common"])
-        self.assertFalse(config["fresh_launch"])
-        self.assertFalse(config["restart_mirror_before_run"])
-        self.assertFalse(config["kill_game_background_before_open"])
-        self.assertFalse(config["require_landscape"])
-        self.assertEqual(config["wake_clicks"], 3)
-        self.assertEqual(config["wake_wait"], 5.0)
-        self.assertEqual(len(config["steps"]), 1)
-        flow = config["steps"][0]
-        self.assertEqual(flow["type"], "yanyun_flow")
-        self.assertEqual(flow["goal"], "playing")
-        self.assertEqual(flow["stage_confirmations"], 2)
-        self.assertEqual(flow["max_recoveries"], 3)
-        self.assertTrue(flow["required"])
+    def test_catalog_has_one_builtin_mode(self):
+        builtins = {cfg["id"] for cfg in mk.list_configs() if not mk._is_recorded_script(cfg)}
+        self.assertEqual(builtins, {"yanyun_moyu"})
 
     def test_moyu_config_requires_stage_and_matching_confirmation(self):
         config = mk.load_config_file(os.path.join(
@@ -116,8 +101,10 @@ class TemplateConfigurationTests(unittest.TestCase):
         self.assertFalse(config["use_common"])
         self.assertEqual(flow["stage_confirmations"], 2)
         self.assertEqual(flow["matching_confirmations"], 2)
+        self.assertIs(flow["close_after_match"], True)
+        self.assertIs(flow["confirm_online_login"], True)
         self.assertGreaterEqual(flow["transition_timeout"], 5)
-        self.assertEqual(flow["max_recoveries"], 3)
+        self.assertNotIn("max_recoveries", flow)
 
     def test_hid_idle_time_parser(self):
         text = '| |   "HIDIdleTime" = 1250000000'
